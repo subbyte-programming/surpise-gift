@@ -12,6 +12,29 @@ test('health endpoint is available', async () => {
   assert.equal(response.body.status, 'ok');
 });
 
+test('database diagnostics are limited to local development', async () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousVercel = process.env.VERCEL;
+  try {
+    process.env.NODE_ENV = 'development';
+    delete process.env.VERCEL;
+    const debugResponse = await request(app).get('/api/debug-db');
+    assert.equal(debugResponse.status, 200);
+    assert.equal(typeof debugResponse.body.readyState, 'number');
+    assert.ok(debugResponse.body.host === null || typeof debugResponse.body.host === 'string');
+
+    process.env.NODE_ENV = 'production';
+    process.env.VERCEL = '1';
+    const productionResponse = await request(app).get('/api/debug-db');
+    assert.equal(productionResponse.status, 404);
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = previousVercel;
+  }
+});
+
 test('login rejects malformed emails and passwords over bcrypt’s byte limit', async () => {
   const malformedEmail = await request(app).post('/api/auth/login').send({ email: 'not-an-email', password: 'some-password' });
   const oversizedPassword = await request(app).post('/api/auth/login').send({ email: 'admin@example.com', password: 'x'.repeat(73) });

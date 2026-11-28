@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "nodemon src/index.js",
     "start": "node src/index.js",
-    "test": "node --test test/app.test.js test/media-delivery.test.js test/mongo.integration.test.js test/render-final-film.test.js",
+    "test": "node --test test/app.test.js test/db.test.js test/media-delivery.test.js test/mongo.integration.test.js test/render-final-film.test.js",
     "db:check": "node scripts/verify-database.js",
     "smtp:check": "node scripts/check-smtp.js",
     "mail:worker": "node scripts/process-reset-mail-jobs.js"

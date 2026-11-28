@@ -36,6 +36,13 @@ app.use('/api', (_req, res, next) => {
   res.set('Cache-Control', 'private, no-store');
   next();
 });
+app.get('/api/debug-db', (_req, res) => {
+  if (process.env.VERCEL || process.env.NODE_ENV === 'production') return res.sendStatus(404);
+  return res.json({
+    readyState: mongoose.connection.readyState,
+    host: mongoose.connection.host || null
+  });
+});
 app.use((req, res, next) => {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
   const hasCookie = (req.headers.cookie || '').split(';').some(value => value.trim().startsWith('sj_session='));
@@ -57,7 +64,7 @@ app.use('/api/recipient/upload', rateLimit({ windowMs: 60 * 60 * 1000, limit: 30
 const giftDiscoveryRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 15, standardHeaders: true, legacyHeaders: false });
 const giftUploadRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false });
 app.use(async (req, res, next) => {
-  if (!process.env.MONGODB_URI || req.path === '/api/health') return next();
+  if (!process.env.MONGODB_URI || req.path === '/api/health' || !req.path.startsWith('/api/')) return next();
   try {
     await connectDatabase();
     next();
@@ -2283,7 +2290,14 @@ app.use((err, req, res, next) => {
     return res.status(503).json({ message: 'Private media is unavailable because its format is missing. Reconfirm the asset with Cloudinary.' });
   }
   const status = err.status || 500;
-  if (status >= 500) console.error('API error:', err.name || 'Error', err.code || 'no-code');
+  if (status >= 500) {
+    const errorName = err.name || 'Error';
+    const isMongoError = /^(Mongoose|Mongo)/.test(errorName);
+    const safeMessage = isMongoError
+      ? String(err.message || '').replace(/mongodb(?:\+srv)?:\/\/[^\s'"]+/gi, '[REDACTED_MONGODB_URI]')
+      : '';
+    console.error('API error:', errorName, err.code || 'no-code', safeMessage);
+  }
   if (res.headersSent) return next(err);
   return res.status(status).json({ message: status >= 500 ? 'Unexpected server error' : err.message || 'Request failed' });
 });

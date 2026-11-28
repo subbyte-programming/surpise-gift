@@ -1,27 +1,40 @@
 const mongoose = require('mongoose');
 
-let connectionPromise;
+let isConnected = false;
 
 async function connectDatabase() {
-  if (!process.env.MONGODB_URI) {
-    return false;
+  const uri = process.env.MONGODB_URI;
+  if (!uri) return false;
+
+  const readyState = mongoose.connection.readyState;
+  if (isConnected && readyState === 1) return true;
+  if (readyState === 1) {
+    isConnected = true;
+    return true;
   }
-  if (mongoose.connection.readyState === 1) return true;
-  
-  if (!connectionPromise) {
-    connectionPromise = mongoose.connect(process.env.MONGODB_URI, {
-      serverSelectionTimeoutMS: 15000,
-      socketTimeoutMS: 45000,
-      maxPoolSize: 10,
-      bufferCommands: false,
-    })
-    .then(() => true)
-    .catch((error) => {
-      connectionPromise = undefined;
-      throw error;
-    });
+
+  isConnected = false;
+  try {
+    if (readyState === 2) {
+      await mongoose.connection.asPromise();
+    } else {
+      await mongoose.connect(uri, {
+        serverSelectionTimeoutMS: 15000,
+        socketTimeoutMS: 45000,
+        maxPoolSize: 10,
+        bufferCommands: false,
+      });
+    }
+    isConnected = true;
+    return true;
+  } catch (error) {
+    isConnected = false;
+    throw error;
   }
-  return connectionPromise;
 }
+
+mongoose.connection.on('disconnected', () => {
+  isConnected = false;
+});
 
 module.exports = { connectDatabase };
