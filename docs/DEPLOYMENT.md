@@ -1,0 +1,52 @@
+# Deployment
+
+## MongoDB Atlas
+
+1. Create a cluster and database user.
+2. Add the deployment platform's outbound network addresses to Network Access. For local development, add only your current public IP; avoid opening access to `0.0.0.0/0` unless temporarily required.
+3. Copy the connection string into `MONGODB_URI`.
+4. Replace the password placeholder and URL-encode any reserved characters in the database password.
+5. Start the server once; Mongoose initializes the application collections and indexes from the models.
+
+## Initial administrator
+
+1. Generate a separate random value for `ADMIN_SETUP_TOKEN` and keep it private in `server/.env`.
+2. Start the app and open `/setup`.
+3. Enter the setup token, administrator name/email, and a unique password of at least 12 characters.
+4. The endpoint refuses setup after the first admin account exists.
+5. Set a long random `JWT_SECRET`; do not use the development default in production.
+
+## Password recovery email
+
+Password recovery requires an outbound SMTP account. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, and `SMTP_FROM`; configure both `SMTP_USER` and `SMTP_PASSWORD` when the relay requires authentication. SMTP TLS is enforced (STARTTLS for non-465 ports, implicit TLS for port 465). Set `CLIENT_ORIGIN` to the exact HTTPS frontend origin in production. The application uses `CLIENT_ORIGIN` as the password-reset link base; a separate `APP_BASE_URL` variable is not used. Keep mail credentials in the server's environment settings, never in the frontend or chat.
+
+The API puts a generic reset request in MongoDB and responds after a 750 ms minimum; SMTP delivery happens later. Unknown and known email addresses use the same public response. Delivery failures clear the undelivered token and are logged by safe error code only. Tokens are hashed at rest, expire after 30 minutes, and are consumed once. The endpoint remains rate-limited and deduplicated per address.
+
+The local Express entry starts the queue worker. Vercel's serverless entry does not run a persistent worker, so `vercel.json` schedules `/api/internal/process-reset-mail-jobs` once per minute; each authorized invocation processes at most one job. Set a random alphanumeric `CRON_SECRET` of at least 32 characters in the Vercel production environment. Vercel sends it as a bearer token. The endpoint fails closed if the secret or MongoDB is unavailable. The schedule runs only after an authorized production deployment; no deployment or live schedule activation was performed here. A standalone worker can also be run with `npm run mail:worker --prefix server`.
+
+Run `npm run smtp:check --prefix server` to verify SMTP TLS/connectivity/authentication without sending an email or printing credentials. Then, only with owner authorization, send one recovery email to a test inbox and complete the reset workflow.
+
+## Cloudinary
+
+Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` in server/Vercel environment variables. These settings are required for private media upload and playback. The browser receives a short-lived signed upload payload and uploads directly; credentials are never returned to the client. Private reads use the installed Cloudinary SDK's `private_download_url` for authenticated assets with an `expires_at` parameter; the application does not store generated delivery URLs. Set `PRIVATE_MEDIA_URL_TTL_SECONDS` between 60 and 3600 (default 1800 seconds). Missing credentials, an invalid TTL, or missing media format fails closed rather than returning a permanent URL.
+
+`CLOUDINARY_AUTH_TOKEN_KEY` is used by Cloudinary's separate CDN auth-token delivery mechanism. It is not required by this implementation because delivery uses signed, expiring Cloudinary API download URLs. Do not invent or guess this key, and do not set it as a substitute for the API credentials or TTL. Existing app authorization is checked before a URL is issued; an already issued URL remains usable only until its expiry. A generated one-pixel asset returned HTTP 200 before expiry and HTTP 401 after its 60-second expiry; browser video range playback and production settings remain unverified.
+
+Video metadata is requested from Cloudinary during server confirmation and includes duration for video uploads. Welcome-video progress requires valid duration metadata. The final-film timeline is rendered locally with FFmpeg using [FINAL_VIDEO_WORKFLOW.md](./FINAL_VIDEO_WORKFLOW.md), then uploaded through the authenticated Cloudinary flow and published only after all stages are complete. Do not run FFmpeg inside Vercel functions.
+
+Sessions use an HttpOnly JWT cookie. For cookie-authenticated changes, the API also checks the request origin against `CLIENT_ORIGIN`.
+
+## Vercel
+
+1. Import the repository.
+2. Set the root to the repository.
+3. Add private environment variables (`MONGODB_URI`, `JWT_SECRET`, `ADMIN_SETUP_TOKEN`, `CRON_SECRET`, SMTP settings, `CLIENT_ORIGIN`, and Cloudinary credentials/TTL).
+4. Ensure the project has the required MongoDB, SMTP, and Cloudinary network access.
+5. After owner authorization only, deploy; Vercel Cron schedules run on production deployments.
+6. Verify `/api/health`, `/`, and the protected scheduled worker with a controlled authorized invocation. Never expose the bearer secret in logs or chat.
+
+## Local verification status
+
+Current gift-flow verification used synthetic database records and mocked Cloudinary resource metadata. Separately, a real provider expiry check used a generated one-pixel asset and verified the expected status before and after the 60-second expiry; the asset was deleted. Browser video playback was not verified. `ffmpeg`/`ffprobe` are unavailable, so current-environment MP4 rendering was not tested. No production deployment was performed; authenticated admin/recipient browser walkthroughs still require owner sign-in. Keep Cloudinary credentials in the ignored `server/.env`; never paste them into chat or commit them. See [TEST_REPORT.md](./TEST_REPORT.md) and [CLOUDINARY_PRIVATE_MEDIA_SECURITY.md](./CLOUDINARY_PRIVATE_MEDIA_SECURITY.md) for current evidence.
+
+The Express server must be deployed with the included `server/api/index.js` serverless entry. Keep Cloudinary uploads outside Vercel request bodies.

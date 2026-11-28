@@ -1,0 +1,113 @@
+.gift-admin { scroll-margin-top: 24px; }
+.gift-admin .panel-heading { align-items: flex-start; }
+.gift-admin .panel-heading h2,.gift-review-area .panel-heading h2 { margin: 4px 0; font: 26px Georgia,serif; color: #33282d; }
+.gift-admin .panel-heading small { color: #877d75; font-size: 10px; letter-spacing: .12em; }
+.gift-description { max-width: 720px; color: #786f69; font-size: 13px; line-height: 1.65; }
+.gift-admin-status,.gift-admin-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.gift-hunt-settings { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; margin: 18px 0; }
+.gift-hunt-settings label,.gift-admin-fields label,.gift-note-editor label { display: grid; gap: 6px; color: #70665f; font-size: 11px; }
+.gift-hunt-settings input,.gift-hunt-settings textarea,.gift-hunt-settings select,.gift-admin-fields input,.gift-admin-fields textarea,.gift-admin-fields select,.gift-note-editor input,.gift-note-editor textarea,.gift-note-editor select { width: 100%; min-width: 0; border: 1px solid #e3ddd2; border-radius: 3px; background: #fffefa; color: #30282b; padding: 10px; font: inherit; }
+.gift-hunt-settings textarea,.gift-admin-fields textarea,.gift-note-editor textarea { min-height: 74px; resize: vertical; }
+.gift-progress-admin,.gift-progress { display: flex; align-items: center; gap: 12px; margin: 16px 0; color: #80756d; font-size: 11px; }
+.gift-progress-admin b,.gift-progress b { color: #765a31; }
+.gift-admin-list { display: grid; gap: 16px; }
+.gift-admin-card { border: 1px solid #e8dfd2; background: #fffefa; padding: 16px; border-radius: 5px; }
+.gift-admin-card.inactive { opacity: .7; border-style: dashed; }
+.gift-admin-card-head,.gift-notes-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.gift-admin-card-head>div { display: flex; gap: 6px; }
+.gift-number,.gift-recipient-number { color: #96713d; letter-spacing: .16em; font-weight: 800; font-size: 10px; }
+.gift-admin-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; margin-top: 14px; }
+.gift-admin-fields .private-location-field { border: 1px solid rgba(148,66,79,.2); background: #fff6f5; padding: 10px; }
+.private-location-field small,.gift-admin-fields small { color: #a04c58; font-size: 10px; line-height: 1.4; }
+.gift-checkboxes { display: flex; flex-wrap: wrap; gap: 12px 20px; margin: 14px 0; }
+.gift-checkboxes label { display: flex; align-items: flex-start; gap: 7px; color: #71685f; font-size: 11px; line-height: 1.4; }
+.gift-file-button { display: inline-flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%; border: 1px solid #e1d7c6; border-radius: 3px; background: #faf6ed; color: #795e38; padding: 9px 11px; font-size: 11px; cursor: pointer; }
+.gift-file-button input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
+.gift-admin-preview { display: block; width: min(230px,100%); max-height: 160px; margin: 10px 0; object-fit: cover; border-radius: 4px; }
+.gift-notes-editor { display: grid; gap: 12px; margin: 18px 0; padding-top: 15px; border-top: 1px solid #eee8dd; }
+.gift-notes-heading h3 { margin: 0; font: 18px Georgia,serif; color: #44373b; }
+.gift-note-editor { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; padding: 12px; border: 1px solid #eee7dc; background: #fbf8f2; }
+.gift-note-editor label:nth-child(2) { grid-column: 1 / -1; }
+.gift-admin-actions { margin-top: 14px; }
+.gift-add-button { margin: 14px 0; }
+.gift-review-area { margin-top: 22px; border-top: 1px solid #e9e2d7; padding-top: 16px; }
+.gift-discovery-review { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid #eee9e1; }
+.gift-discovery-review>div:first-child { display: grid; gap: 4px; }
+.gift-discovery-review small { color: #827970; font-size: 10px; }
+.gift-discovery-review img { width: min(230px,100%); max-height: 180px; object-fit: cover; border-radius: 4px; }
+.gift-discovery-review p { margin: 0; color: #70665f; font-size: 12px; }
+.gift-error { margin: 12px 0; }
+.gift-notice { margin: 12px 0; padding: 10px 12px; border: 1px solid #d6e5d6; background: #f2f8f1; color: #456a49; font-size: 12px; }
+.gift-preview-backdrop { position: fixed; z-index: 80; inset: 0; display: grid; place-items: center; overflow: auto; padding: 18px; background: #130d12cc; }
+.gift-preview-backdrop .gift-recipient-card { width: min(640px,100%); max-height: 92vh; overflow: auto; }
+.gift-preview-close { float: right; }
+.gift-hunt-loading { max-width: 1000px; margin: 24px auto; padding: 20px 38px; color: #7d726a; }
+.gift-hunt-section { width: min(1050px,100%); margin: 30px auto; padding: 0 38px 42px; }
+.gift-hunt-intro { max-width: 680px; margin: 12px auto 28px; text-align: center; }
+.gift-hunt-intro .eyebrow { color: #947041; }
+.gift-hunt-intro h2 { margin: 0; color: #30252b; font: clamp(30px,5vw,48px)/1.08 Georgia,serif; letter-spacing: -.025em; }
+.gift-hunt-intro p { margin: 12px 0 0; color: #80766f; font: 15px/1.6 Georgia,serif; }
+.gift-progress { max-width: 720px; margin: 0 auto 20px; }
+.gift-progress>span { white-space: nowrap; }
+.gift-progress>div { flex: 1; height: 7px; overflow: hidden; border-radius: 8px; background: #e6dfd4; }
+.gift-progress>div i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg,#9b3147,#c99e5d); transition: width .4s ease; }
+.gift-timeline { position: relative; display: grid; gap: 14px; max-width: 760px; margin: auto; }
+.gift-timeline::before { content: ""; position: absolute; top: 24px; bottom: 24px; left: 18px; width: 1px; background: #dfd1bd; }
+.gift-recipient-card { position: relative; display: flex; gap: 13px; min-width: 0; padding: 18px; border: 1px solid #e8dfd1; border-radius: 5px; background: linear-gradient(145deg,#fffefa,#f9f4e9); box-shadow: 0 12px 32px #21181b0b; }
+.gift-recipient-card.current { border-color: #c8a86d; box-shadow: 0 12px 35px #a37c3a16; }
+.gift-recipient-card.locked { opacity: .68; }
+.gift-card-marker { position: relative; z-index: 1; flex: 0 0 38px; width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid #d8c6a7; border-radius: 50%; background: #fffdf7; color: #956e39; }
+.gift-recipient-card.complete .gift-card-marker { color: #527558; border-color: #b7cfb6; }
+.gift-card-content { min-width: 0; flex: 1; }
+.gift-card-content h3 { margin: 5px 0 10px; color: #34282d; font: 23px Georgia,serif; }
+.gift-recipient-image { display: block; max-width: 100%; max-height: 260px; margin: 12px 0; object-fit: cover; border-radius: 4px; }
+.gift-clue { padding: 13px; border-left: 2px solid #bb9459; background: #f8f2e7; }
+.gift-clue span,.gift-next-clue span { color: #947041; font-size: 9px; font-weight: 800; letter-spacing: .15em; text-transform: uppercase; }
+.gift-clue p { margin: 6px 0 0; color: #4a3e3a; font: 16px/1.65 Georgia,serif; white-space: pre-wrap; }
+.gift-hint-toggle { margin: 10px 0 0; border: 0; background: none; color: #916c3b; text-decoration: underline; font-size: 11px; }
+.gift-hint { margin: 8px 0 0; padding: 10px; background: #f3ead8; color: #655746; font-size: 12px; }
+.gift-chit { margin-top: 14px; padding: 15px; border: 1px solid #e8dac0; background: #fff9e9; box-shadow: 0 5px 15px #1a10100b; }
+.gift-chit>span { color: #896b43; font: 17px Georgia,serif; }
+.gift-chit p { margin: 8px 0; color: #4b3c3a; font: 15px/1.7 Georgia,serif; white-space: pre-wrap; }
+.gift-chit img { display: block; max-width: 100%; max-height: 300px; margin: 8px auto; object-fit: contain; }
+.gift-chit small { display: block; text-align: right; color: #846c54; font: italic 14px Georgia,serif; }
+.gift-status { display: flex; align-items: center; gap: 6px; margin: 12px 0; font-size: 12px; }
+.gift-status.waiting { color: #856638; }
+.gift-status.rejected { display: block; padding: 12px; border-left: 3px solid #a34a55; background: #fff1f1; color: #783840; }
+.gift-status.rejected p { margin: 5px 0 0; font-size: 11px; }
+.gift-status.complete-status { color: #4e7554; }
+.gift-next-clue { margin: 12px 0; padding: 12px; border: 1px dashed #cdb687; color: #51443b; font: 14px/1.6 Georgia,serif; white-space: pre-wrap; }
+.gift-next-clue span { display: block; margin-bottom: 5px; }
+.recipient-proof { margin: 10px 8px 0 0; }
+.gift-proof-required,.gift-approval-copy { display: block; margin: 8px 0; color: #7c6c58; font-size: 10px; }
+.gift-confirm-button { margin-top: 12px; min-height: 44px; }
+.gift-paused { max-width: 760px; margin: 12px auto; padding: 13px; background: #f5efe3; color: #725e43; text-align: center; font-size: 12px; }
+.gift-completion { max-width: 760px; margin: 24px auto 0; padding: clamp(24px,6vw,48px); border: 1px solid #cdb17a; background: radial-gradient(circle at 50% 0,#fdf5df,#fffdf7 55%); color: #3c3031; text-align: center; box-shadow: 0 18px 55px #3a241015; }
+.gift-completion>svg { color: #a67d43; }
+.gift-completion .eyebrow { margin: 12px 0 8px; color: #947041; }
+.gift-completion h2 { margin: 0; font: clamp(27px,5vw,42px) Georgia,serif; }
+.gift-completion p,.gift-completion blockquote { color: #70625a; font: 15px/1.7 Georgia,serif; white-space: pre-wrap; }
+.gift-completion blockquote { margin: 18px 0; padding: 16px; background: #f6efdf; }
+.gift-completion small { color: #80766f; }
+
+@media(max-width:700px) {
+  .gift-admin { padding: 16px; }
+  .gift-admin .panel-heading { flex-direction: column; }
+  .gift-admin-status { width: 100%; }
+  .gift-hunt-settings,.gift-admin-fields,.gift-note-editor { grid-template-columns: 1fr; }
+  .gift-note-editor label:nth-child(2) { grid-column: auto; }
+  .gift-hunt-section { margin: 22px auto; padding: 0 16px 30px; }
+  .gift-hunt-intro { margin-bottom: 20px; }
+  .gift-hunt-intro p { font-size: 13px; }
+  .gift-progress { gap: 7px; font-size: 10px; }
+  .gift-recipient-card { gap: 9px; padding: 13px; }
+  .gift-card-marker { flex-basis: 32px; width: 32px; height: 32px; }
+  .gift-timeline::before { left: 15px; }
+  .gift-card-content h3 { font-size: 20px; }
+  .gift-clue p,.gift-chit p { font-size: 14px; }
+  .gift-confirm-button { width: 100%; }
+}
+
+@media(prefers-reduced-motion:reduce) {
+  .gift-progress>div i { transition: none; }
+}

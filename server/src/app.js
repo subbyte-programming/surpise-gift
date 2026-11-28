@@ -1,0 +1,2289 @@
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
+const qrcode = require('qrcode');
+const cloudinary = require('cloudinary').v2;
+const { enqueuePasswordReset, processNextPasswordResetJob } = require('./password-reset-queue');
+const { createPrivateMediaUrl, getPrivateMediaTtl } = require('./media-delivery');
+const auth = require('./middleware/auth');
+const { getJwtSecret } = require('./middleware/auth');
+const { connectDatabase } = require('./config/db');
+const { User, Journey, Stage, QRInvitation, Submission, Notification, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery } = require('./models');
+
+const app = express();
+app.use(helmet({
+  crossOriginResourcePolicy: false,
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      imgSrc: ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
+      mediaSrc: ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
+      connectSrc: ["'self'", 'https://api.cloudinary.com'],
+      fontSrc: ["'self'", 'data:'],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      scriptSrc: ["'self'"]
+    }
+  }
+}));
+app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173', credentials: true }));
+app.use(express.json({ limit: '1mb' }));
+app.use('/api', (_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
+app.use((req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  const hasCookie = (req.headers.cookie || '').split(';').some(value => value.trim().startsWith('sj_session='));
+  if (!hasCookie || req.headers.authorization?.startsWith('Bearer ')) return next();
+  const origin = req.get('origin');
+  const allowedOrigins = [process.env.CLIENT_ORIGIN || 'http://localhost:5173'];
+  const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0].trim();
+  if (forwardedProto) allowedOrigins.push(`${forwardedProto}://${req.get('host')}`);
+  if (!origin || !allowedOrigins.includes(origin)) return res.status(403).json({ message: 'Request origin is not allowed' });
+  next();
+});
+app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 20 }));
+const loginRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false });
+const passwordResetRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
+app.use('/api/auth/forgot-password', passwordResetRateLimit);
+app.use('/api/auth/reset-password', passwordResetRateLimit);
+app.use('/api/invitations', rateLimit({ windowMs: 15 * 60 * 1000, limit: 8 }));
+app.use('/api/recipient/upload', rateLimit({ windowMs: 60 * 60 * 1000, limit: 30 }));
+const giftDiscoveryRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 15, standardHeaders: true, legacyHeaders: false });
+const giftUploadRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false });
+app.use(async (req, res, next) => {
+  if (!process.env.MONGODB_URI || req.path === '/api/health') return next();
+  try {
+    await connectDatabase();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+const demo = {
+  journey: { _id: 'demo-journey', title: 'Our Beautiful Secret Journey', recipientName: 'My Favorite Person', status: 'active', settings: { minimumParticipants: 4 } },
+  stages: [
+    { _id: 'stage-1', number: 1, title: 'The Secret Begins', subtitle: 'A little mystery, just for you', status: 'active', description: 'Every great story starts with a moment of courage.' },
+    { _id: 'stage-2', number: 2, title: 'A Family Full of Love', subtitle: 'Memories waiting to be found', status: 'locked', participantRequirement: 4 },
+    { _id: 'stage-3', number: 3, title: 'A Letter from My Heart', subtitle: 'Some words need to be felt', status: 'locked' },
+    { _id: 'stage-4', number: 4, title: 'The Ultimate Surprise', subtitle: 'The final reveal', status: 'locked' }
+  ]
+};
+
+async function getRecipientJourneySession(userId) {
+  return JourneySession.findOne({ recipient: userId, verifiedAt: { $exists: true } }).sort({ verifiedAt: -1 });
+}
+
+async function getRecipientStage(userId, stageId, requireActive = false) {
+  const session = await getRecipientJourneySession(userId);
+  if (!session) return { error: 'Verified journey access is required' };
+  const journey = await Journey.findById(session.journey).select('status');
+  if (!journey || journey.status !== 'active') return { error: 'Journey is not currently active' };
+  const query = { _id: stageId, journey: session.journey };
+  if (requireActive) query.status = 'active';
+  const stage = await Stage.findOne(query);
+  if (!stage) return { error: 'Stage is not available in this journey' };
+  return { session, stage };
+}
+
+async function getAdminDashboardStats(adminId) {
+  const journeys = await Journey.find({ admin: adminId }).select('_id').lean();
+  const journeyIds = journeys.map(journey => journey._id);
+  if (!journeyIds.length) {
+    return {
+      totalJourneys: 0, totalStages: 0, totalRecipients: 0, qrScans: 0, activeInvitations: 0,
+      pendingApprovals: 0, approvedSubmissions: 0, rejectedSubmissions: 0, photos: 0,
+      videos: 0, participants: 0, completedStages: 0, progress: 0
+    };
+  }
+  const now = new Date();
+  const [totalStages, totalRecipients, invitations, activeInvitations, pendingApprovals, approvedSubmissions, rejectedSubmissions, photos, videos, participants, completedStages] = await Promise.all([
+    Stage.countDocuments({ journey: { $in: journeyIds } }),
+    JourneySession.distinct('recipient', { journey: { $in: journeyIds }, verifiedAt: { $exists: true }, recipient: { $exists: true } }),
+    QRInvitation.find({ journey: { $in: journeyIds } }).select('scans').lean(),
+    QRInvitation.countDocuments({ journey: { $in: journeyIds }, revokedAt: { $exists: false }, usedAt: { $exists: false }, $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] }),
+    Submission.countDocuments({ journey: { $in: journeyIds }, status: { $in: ['submitted', 'pending_review'] } }),
+    Submission.countDocuments({ journey: { $in: journeyIds }, status: 'approved' }),
+    Submission.countDocuments({ journey: { $in: journeyIds }, status: { $in: ['rejected', 'resubmission_required'] } }),
+    MediaAsset.countDocuments({ journey: { $in: journeyIds }, resourceType: 'image' }),
+    MediaAsset.countDocuments({ journey: { $in: journeyIds }, resourceType: 'video' }),
+    FamilyParticipant.countDocuments({ journey: { $in: journeyIds } }),
+    Stage.countDocuments({ journey: { $in: journeyIds }, status: 'completed' })
+  ]);
+  return {
+    totalJourneys: journeys.length,
+    totalStages,
+    totalRecipients: totalRecipients.length,
+    qrScans: invitations.reduce((total, invitation) => total + invitation.scans.length, 0),
+    activeInvitations,
+    pendingApprovals,
+    approvedSubmissions,
+    rejectedSubmissions,
+    photos,
+    videos,
+    participants,
+    completedStages,
+    progress: totalStages ? Math.round(completedStages / totalStages * 100) : 0
+  };
+}
+
+function signUser(user) {
+  return jwt.sign({ id: user._id, name: user.name, email: user.email, role: user.role, authVersion: user.authVersion || 0 }, getJwtSecret(), { expiresIn: process.env.JWT_EXPIRES_IN || '7d' });
+}
+
+function establishSession(res, user, status = 200) {
+  const token = signUser(user);
+  res.cookie('sj_session', token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  });
+  return res.status(status);
+}
+
+function getDeliveryUrl(asset) {
+  return createPrivateMediaUrl(asset).url;
+}
+
+function mediaForResponse(asset) {
+  const result = asset.toObject ? asset.toObject() : { ...asset };
+  const delivery = createPrivateMediaUrl(asset);
+  result.secureUrl = delivery.url;
+  result.deliveryExpiresAt = new Date(delivery.expiresAt * 1000).toISOString();
+  delete result.cloudinaryPublicId;
+  delete result.owner;
+  return result;
+}
+
+function getAttachmentDeliveryUrl(asset) {
+  return createPrivateMediaUrl(asset, { attachment: true }).url;
+}
+
+function validObjectId(value) {
+  return typeof value === 'string' && /^[a-f\d]{24}$/i.test(value);
+}
+
+function defaultGiftItems() {
+  return Array.from({ length: 7 }, (_, index) => ({
+    number: index + 1,
+    name: `Gift ${index + 1}`,
+    privateLocation: '',
+    clue: '',
+    hint: '',
+    nextClue: '',
+    photoProofRequired: false,
+    ownerApprovalRequired: true,
+    unlockMode: 'automatic',
+    active: true,
+    notes: [{ heading: 'A little note', message: '', signature: '', order: 0, revealCondition: 'on_unlock' }]
+  }));
+}
+
+async function getRecipientGiftHuntContext(userId) {
+  const session = await getRecipientJourneySession(userId);
+  if (!session) return { error: 'Verified journey access is required' };
+  const journey = await Journey.findById(session.journey).select('status');
+  if (!journey || journey.status !== 'active') return { error: 'Journey is not currently active' };
+  const hunt = await GiftHunt.findOne({ journey: session.journey });
+  if (!hunt || !['published', 'completed'].includes(hunt.status)) return { error: 'The gift hunt is not currently available' };
+  const gifts = hunt.gifts.filter(gift => gift.active).sort((left, right) => left.number - right.number);
+  const discoveries = await GiftDiscovery.find({ hunt: hunt._id, recipient: userId });
+  const discoveryByGift = new Map(discoveries.map(discovery => [String(discovery.giftId), discovery]));
+  let visibleThrough = gifts.length ? 0 : -1;
+  let waitingForManualUnlock = false;
+  for (let index = 1; index < gifts.length; index += 1) {
+    const previousDiscovery = discoveryByGift.get(String(gifts[index - 1]._id));
+    if (previousDiscovery?.status !== 'discovered') break;
+    if (gifts[index].unlockMode === 'manual' && !gifts[index].manuallyUnlockedAt) {
+      waitingForManualUnlock = true;
+      break;
+    }
+    visibleThrough = index;
+  }
+  const allComplete = gifts.length > 0 && gifts.every(gift => discoveryByGift.get(String(gift._id))?.status === 'discovered');
+  if (allComplete) visibleThrough = gifts.length - 1;
+  return { session, journey, hunt, gifts, discoveries, discoveryByGift, visibleThrough, waitingForManualUnlock, allComplete };
+}
+
+async function serializeAdminGiftHunt(hunt) {
+  const mediaIds = hunt.gifts.flatMap(gift => [
+    gift.previewMedia,
+    ...gift.notes.map(note => note.handwrittenMedia)
+  ]).filter(Boolean);
+  const [media, discoveries] = await Promise.all([
+    mediaIds.length
+      ? MediaAsset.find({ _id: { $in: mediaIds }, journey: hunt.journey }).select('+secureUrl format journey giftItem giftNote owner purpose resourceType cloudinaryPublicId title approvalStatus')
+      : [],
+    GiftDiscovery.find({ hunt: hunt._id }).sort({ updatedAt: -1 }).populate('recipient', 'name email').lean()
+  ]);
+  const mediaById = new Map(media.map(asset => [String(asset._id), asset]));
+  const safeAdminMedia = (mediaId, giftId, purpose, noteId) => {
+    if (!mediaId) return null;
+    const asset = mediaById.get(String(mediaId));
+    if (!asset
+      || String(asset.journey) !== String(hunt.journey)
+      || String(asset.giftItem) !== giftId
+      || String(asset.owner) !== String(hunt.admin)
+      || asset.purpose !== purpose
+      || (noteId && String(asset.giftNote) !== noteId)) return null;
+    return mediaForResponse(asset);
+  };
+  const gifts = hunt.gifts.map(gift => {
+    const giftId = String(gift._id);
+    const result = gift.toObject();
+    result.previewMedia = safeAdminMedia(gift.previewMedia, giftId, 'gift-preview');
+    result.notes = gift.notes.map(note => {
+      const noteResult = note.toObject();
+      noteResult.handwrittenMedia = safeAdminMedia(note.handwrittenMedia, giftId, 'gift-note', String(note._id));
+      return noteResult;
+    });
+    return result;
+  });
+  const discoveryMediaIds = discoveries.map(discovery => discovery.proofMedia).filter(Boolean);
+  const proofAssets = discoveryMediaIds.length
+    ? await MediaAsset.find({ _id: { $in: discoveryMediaIds }, journey: hunt.journey, purpose: 'gift-proof' })
+    : [];
+  const proofById = new Map(proofAssets.map(asset => [String(asset._id), asset]));
+  const safeDiscoveries = discoveries.map(discovery => {
+    const giftId = String(discovery.giftId);
+    const gift = gifts.find(item => String(item._id) === giftId);
+    const proof = proofById.get(String(discovery.proofMedia));
+    return {
+      ...discovery,
+      gift: gift ? { _id: gift._id, number: gift.number, name: gift.name } : null,
+      proofMedia: proof && String(proof.owner) === String(discovery.recipient?._id)
+        ? mediaForResponse(proof)
+        : null
+    };
+  });
+  return { hunt: { ...hunt.toObject(), gifts }, discoveries: safeDiscoveries };
+}
+
+async function serializeRecipientGiftHunt(context) {
+  const {
+    hunt, gifts, discoveryByGift, visibleThrough, waitingForManualUnlock, allComplete
+  } = context;
+  const visibleGifts = gifts.slice(0, visibleThrough + 1);
+  const mediaIds = visibleGifts.flatMap(gift => [
+    gift.previewMedia,
+    ...gift.notes.map(note => note.handwrittenMedia)
+  ]).filter(Boolean);
+  const media = mediaIds.length
+    ? await MediaAsset.find({ _id: { $in: mediaIds }, journey: hunt.journey }).select('+secureUrl format journey giftItem giftNote owner purpose resourceType cloudinaryPublicId title approvalStatus')
+    : [];
+  const mediaById = new Map(media.map(asset => [String(asset._id), asset]));
+  const resultGifts = visibleGifts.map(gift => {
+    const giftId = String(gift._id);
+    const giftIndex = gifts.indexOf(gift);
+    const discovery = discoveryByGift.get(giftId);
+    const unlocked = giftIndex <= visibleThrough;
+    const nextGiftUnlocked = giftIndex + 1 <= visibleThrough;
+    const notes = gift.notes
+      .filter(note => note.revealCondition === 'on_unlock' || discovery?.status === 'discovered')
+      .sort((left, right) => left.order - right.order)
+      .map(note => {
+        const noteImage = mediaById.get(String(note.handwrittenMedia));
+        const imageIsAuthorized = noteImage
+          && String(noteImage.journey) === String(hunt.journey)
+          && String(noteImage.giftItem) === giftId
+          && String(noteImage.giftNote) === String(note._id)
+          && noteImage.purpose === 'gift-note'
+          && String(noteImage.owner) === String(hunt.admin);
+        return {
+          _id: note._id,
+          heading: note.heading,
+          message: note.message,
+          signature: note.signature,
+          handwrittenImageUrl: imageIsAuthorized ? getDeliveryUrl(noteImage) : null
+        };
+      });
+    const preview = mediaById.get(String(gift.previewMedia));
+    const previewIsAuthorized = preview
+      && String(preview.journey) === String(hunt.journey)
+      && String(preview.giftItem) === giftId
+      && preview.purpose === 'gift-preview'
+      && String(preview.owner) === String(hunt.admin);
+    const item = {
+      _id: gift._id,
+      number: gift.number,
+      name: gift.name,
+      clue: unlocked ? gift.clue : undefined,
+      hint: unlocked ? gift.hint : undefined,
+      nextClue: discovery?.status === 'discovered' && nextGiftUnlocked ? gift.nextClue : undefined,
+      photoProofRequired: Boolean(gift.photoProofRequired),
+      ownerApprovalRequired: Boolean(gift.ownerApprovalRequired),
+      notes,
+      previewImageUrl: previewIsAuthorized ? getDeliveryUrl(preview) : null,
+      discovery: discovery ? {
+        status: discovery.status,
+        confirmedAt: discovery.confirmedAt,
+        reviewMessage: discovery.reviewMessage
+      } : null
+    };
+    return item;
+  });
+  const finalFilm = hunt.finalReveal.target === 'final-film'
+    ? await FinalFilm.findOne({ journey: hunt.journey }).select('publishedAt')
+    : null;
+  const finalRevealReady = allComplete
+    && Boolean(hunt.finalReveal)
+    && (hunt.finalReveal.target !== 'final-film' || Boolean(finalFilm?.publishedAt));
+  return {
+    hunt: {
+      title: hunt.title,
+      status: hunt.status,
+      finalMessage: allComplete ? hunt.finalMessage : undefined,
+      finalReveal: {
+        title: hunt.finalReveal.title,
+        message: finalRevealReady ? hunt.finalReveal.message : undefined,
+        target: hunt.finalReveal.target,
+        available: finalRevealReady
+      }
+    },
+    gifts: resultGifts,
+    progress: {
+      completed: gifts.filter(gift => discoveryByGift.get(String(gift._id))?.status === 'discovered').length,
+      total: gifts.length
+    },
+    waitingForManualUnlock,
+    completed: allComplete
+  };
+}
+
+async function getRecipientGiftHuntContextForPreview(hunt, gift) {
+  const mediaIds = [gift.previewMedia, ...gift.notes.map(note => note.handwrittenMedia)].filter(Boolean);
+  const media = mediaIds.length
+    ? await MediaAsset.find({ _id: { $in: mediaIds }, journey: hunt.journey })
+    : [];
+  const mediaById = new Map(media.map(asset => [String(asset._id), asset]));
+  const preview = mediaById.get(String(gift.previewMedia));
+  const previewImageUrl = preview
+    && String(preview.giftItem) === String(gift._id)
+    && String(preview.owner) === String(hunt.admin)
+    && preview.purpose === 'gift-preview'
+    ? getDeliveryUrl(preview)
+    : null;
+  const notes = gift.notes
+    .filter(note => note.revealCondition === 'on_unlock')
+    .sort((left, right) => left.order - right.order)
+    .map(note => {
+      const image = mediaById.get(String(note.handwrittenMedia));
+      const imageIsAuthorized = image
+        && String(image.giftItem) === String(gift._id)
+        && String(image.giftNote) === String(note._id)
+        && String(image.owner) === String(hunt.admin)
+        && image.purpose === 'gift-note';
+      return {
+        _id: note._id,
+        heading: note.heading,
+        message: note.message,
+        signature: note.signature,
+        handwrittenImageUrl: imageIsAuthorized ? getDeliveryUrl(image) : null
+      };
+    });
+  return {
+    _id: gift._id,
+    number: gift.number,
+    name: gift.name,
+    clue: gift.clue,
+    hint: gift.hint,
+    photoProofRequired: Boolean(gift.photoProofRequired),
+    ownerApprovalRequired: Boolean(gift.ownerApprovalRequired),
+    previewImageUrl,
+    notes
+  };
+}
+
+function isGeneratedPublicId(publicId) {
+  return typeof publicId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(publicId);
+}
+
+function validateGiftImageUpload(asset) {
+  if (!['jpg', 'jpeg', 'png', 'webp'].includes(String(asset.format || '').toLowerCase())) {
+    return { status: 415, message: 'Gift images must be JPEG, PNG, or WebP files' };
+  }
+  const bytes = Number(asset.bytes);
+  if (!Number.isSafeInteger(bytes) || bytes < 0) {
+    return { status: 502, message: 'Cloudinary returned invalid image metadata' };
+  }
+  if (bytes > 10 * 1024 * 1024) {
+    return { status: 413, message: 'Gift images must be 10 MB or smaller' };
+  }
+  return null;
+}
+
+async function findVerifiedCloudinaryAsset(publicId, resourceType, expectedFolder) {
+  const expectedPublicId = `${expectedFolder}/${publicId}`;
+  for (const candidate of [publicId, expectedPublicId]) {
+    let asset;
+    try {
+      asset = await cloudinary.api.resource(candidate, {
+        resource_type: resourceType,
+        type: 'authenticated',
+        media_metadata: resourceType === 'video'
+      });
+    } catch (error) {
+      if (error.http_code === 404 || error.error?.http_code === 404) continue;
+      throw error;
+    }
+    const publicIdMatches = asset.public_id === publicId || asset.public_id === expectedPublicId;
+    const folderMatches = asset.asset_folder === expectedFolder || asset.folder === expectedFolder || asset.public_id === expectedPublicId;
+    if (asset.resource_type === resourceType && publicIdMatches && folderMatches) return asset;
+  }
+  return null;
+}
+
+function getDeviceCategory(userAgent = '') {
+  const browser = /edg\//i.test(userAgent) ? 'edge'
+    : /firefox\//i.test(userAgent) ? 'firefox'
+      : /chrome\//i.test(userAgent) ? 'chrome'
+        : /safari\//i.test(userAgent) ? 'safari' : 'other';
+  const device = /ipad|tablet/i.test(userAgent) ? 'tablet'
+    : /mobile|iphone|android/i.test(userAgent) ? 'mobile' : 'desktop';
+  return `${device}/${browser}`;
+}
+
+function stageForResponse(stage, hideAnswers = false, includeMediaIds = false) {
+  const result = stage.toObject();
+  if (hideAnswers && result.quiz?.questions) {
+    result.quiz.questions = result.quiz.questions.map(({ answer, ...question }) => question);
+  }
+  if (result.instructionMedia) {
+    result.instructionVideoUrl = getDeliveryUrl(result.instructionMedia);
+    if (includeMediaIds) result.instructionMediaId = result.instructionMedia._id;
+    delete result.instructionMedia;
+  }
+  if (result.coverMedia) {
+    result.coverImageUrl = getDeliveryUrl(result.coverMedia);
+    if (includeMediaIds) result.coverMediaId = result.coverMedia._id;
+    delete result.coverMedia;
+  }
+  if (result.flyerMedia) {
+    result.flyerUrl = getDeliveryUrl(result.flyerMedia);
+    if (includeMediaIds) result.flyerMediaId = result.flyerMedia._id;
+    delete result.flyerMedia;
+  }
+  if (result.letter?.imageMedia) {
+    result.letter.imageUrl = getDeliveryUrl(result.letter.imageMedia);
+    if (includeMediaIds) result.letter.imageMediaId = result.letter.imageMedia._id;
+    delete result.letter.imageMedia;
+  }
+  delete result.instructionMedia;
+  delete result.coverMedia;
+  delete result.flyerMedia;
+  if (result.letter) delete result.letter.imageMedia;
+  return result;
+}
+
+app.get('/api/health', (_req, res) => res.json({
+  status: 'ok',
+  database: mongoose.connection.readyState === 1 ? 'connected' : process.env.MONGODB_URI ? 'configured' : 'not_configured'
+}));
+
+function normalizeEmail(email) {
+  if (typeof email !== 'string') return null;
+  const normalized = email.trim().toLowerCase();
+  return normalized.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized) ? normalized : null;
+}
+
+app.post('/api/auth/login', loginRateLimit, async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  const password = req.body?.password;
+  if (!email || typeof password !== 'string' || password.length === 0 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ message: 'Enter a valid email and password' });
+  }
+  if (process.env.MONGODB_URI) {
+    const user = await User.findOne({ email, isActive: true }).select('+authVersion');
+    if (!user || !(await bcrypt.compare(password, user.passwordHash))) return res.status(401).json({ message: 'Invalid email or password' });
+    return establishSession(res, user).json({ user: { id: user._id, name: user.name, email: user.email, role: user.role } });
+  }
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(503).json({ message: 'Configure MongoDB before enabling authentication' });
+  }
+  if (email === 'admin@example.com' && password === 'admin123') {
+    return establishSession(res, { _id: 'demo-admin', name: 'Journey Creator', email, role: 'admin' }).json({ user: { id: 'demo-admin', name: 'Journey Creator', email, role: 'admin' } });
+  }
+  if (email === 'recipient@example.com' && password === 'recipient123') {
+    return establishSession(res, { _id: 'demo-recipient', name: 'My Favorite Person', email, role: 'recipient' }).json({ user: { id: 'demo-recipient', name: 'My Favorite Person', email, role: 'recipient' } });
+  }
+  return res.status(401).json({ message: 'For demo access use admin@example.com / admin123 or recipient@example.com / recipient123' });
+});
+
+app.get('/api/internal/process-reset-mail-jobs', async (req, res) => {
+  const expectedSecret = process.env.CRON_SECRET;
+  if (!expectedSecret || Buffer.byteLength(expectedSecret) < 32) {
+    return res.status(503).json({ message: 'Scheduled mail worker is not configured' });
+  }
+
+  const authorization = req.get('authorization') || '';
+  const suppliedSecret = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  const supplied = Buffer.from(suppliedSecret);
+  const expected = Buffer.from(expectedSecret);
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    return res.status(401).json({ message: 'Unauthorized' });
+  }
+  if (!process.env.MONGODB_URI) {
+    return res.status(503).json({ message: 'Scheduled mail worker requires MongoDB' });
+  }
+
+  try {
+    const processed = await processNextPasswordResetJob() ? 1 : 0;
+    return res.status(200).json({ processed });
+  } catch (error) {
+    const errorCode = typeof error.code === 'string' && /^[A-Z0-9_-]{1,80}$/i.test(error.code)
+      ? error.code
+      : 'WORKER_ERROR';
+    console.error('Scheduled password reset worker failed', errorCode);
+    return res.status(503).json({ message: 'Scheduled mail worker could not process queued email' });
+  }
+});
+
+app.post('/api/auth/forgot-password', async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  if (!email) return res.status(400).json({ message: 'Enter a valid email address' });
+  const requestStartedAt = Date.now();
+  const neutralMessage = 'Password reset request received. Check your email if an account exists and delivery is available.';
+  const respondGenerically = async (status = 202) => {
+    const remainingDelay = 750 - (Date.now() - requestStartedAt);
+    if (remainingDelay > 0) await new Promise(resolve => setTimeout(resolve, remainingDelay));
+    return res.status(status).json({ message: neutralMessage });
+  };
+  if (!process.env.MONGODB_URI) return respondGenerically(503);
+  try {
+    await enqueuePasswordReset(email);
+  } catch (error) {
+    console.error('Password reset request queue unavailable', error.code || 'QUEUE_ERROR');
+    return respondGenerically(503);
+  }
+  return respondGenerically();
+});
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  const { token, password } = req.body || {};
+  if (typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token)) {
+    return res.status(400).json({ message: 'This password reset link is invalid or expired' });
+  }
+  if (typeof password !== 'string' || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ message: 'Choose a password with at least 12 characters and no more than 72 bytes' });
+  }
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Password recovery requires MongoDB' });
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const passwordHash = await bcrypt.hash(password, 12);
+  const user = await User.findOneAndUpdate({
+    passwordResetTokenHash: tokenHash,
+    passwordResetExpiresAt: { $gt: new Date() },
+    isActive: true
+  }, {
+    $set: { passwordHash },
+    $unset: { passwordResetTokenHash: 1, passwordResetExpiresAt: 1, passwordResetRequestedAt: 1 },
+    $inc: { authVersion: 1 }
+  }, { returnDocument: 'before' }).select('_id');
+
+  if (!user) {
+    await User.updateOne({
+      passwordResetTokenHash: tokenHash,
+      passwordResetExpiresAt: { $lte: new Date() }
+    }, {
+      $unset: { passwordResetTokenHash: 1, passwordResetExpiresAt: 1, passwordResetRequestedAt: 1 }
+    });
+    return res.status(400).json({ message: 'This password reset link is invalid or expired' });
+  }
+  res.clearCookie('sj_session', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    path: '/'
+  });
+  return res.json({ message: 'Password updated. Sign in with your new password.' });
+});
+
+app.post('/api/auth/register-admin', async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Configure MONGODB_URI to create an admin account' });
+  const expectedToken = process.env.ADMIN_SETUP_TOKEN;
+  const receivedToken = req.get('x-admin-setup-token') || '';
+  if (!expectedToken || receivedToken.length !== expectedToken.length || !crypto.timingSafeEqual(Buffer.from(receivedToken), Buffer.from(expectedToken))) {
+    return res.status(403).json({ message: 'A valid one-time admin setup token is required' });
+  }
+  if (await User.exists({ role: 'admin' })) return res.status(409).json({ message: 'An admin account already exists; use the login page' });
+  const { name, email, password } = req.body || {};
+  if (!name || !email || !password || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) return res.status(400).json({ message: 'Name, email and a password of 12–72 bytes are required' });
+  if (await User.exists({ email: email.toLowerCase() })) return res.status(409).json({ message: 'Email already registered' });
+  try {
+    const user = await User.create({ name, email: email.toLowerCase(), passwordHash: await bcrypt.hash(password, 12), role: 'admin' });
+    establishSession(res, user, 201).json({ user: { id: user._id, name: user.name, email: user.email, role: user.role } });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: 'Admin setup has already been completed or this email is registered' });
+    throw error;
+  }
+});
+
+app.get('/api/auth/me', auth(), (req, res) => res.json({ user: req.user }));
+app.post('/api/auth/logout', (_req, res) => {
+  res.clearCookie('sj_session', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    path: '/'
+  });
+  res.status(204).end();
+});
+
+app.get('/api/admin/dashboard', auth('admin'), async (_req, res) => {
+  const cloudinaryConfigured = Boolean(process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET);
+  const configuration = {
+    cloudinaryConfigured,
+    privateMediaDelivery: cloudinaryConfigured ? 'expiring-private-download' : 'unavailable',
+    privateMediaUrlTtlSeconds: cloudinaryConfigured ? getPrivateMediaTtl() : null
+  };
+  if (!process.env.MONGODB_URI) return res.json({ journey: demo.journey, stages: demo.stages, configuration, stats: { totalJourneys: 1, totalStages: 4, totalRecipients: 1, qrScans: 1, activeInvitations: 1, pendingApprovals: 2, approvedSubmissions: 8, rejectedSubmissions: 1, photos: 12, videos: 5, participants: 4, completedStages: 1, progress: 25 } });
+  const journey = await Journey.findOne({ admin: _req.user.id }).sort({ createdAt: -1 }).populate('settings.welcomeMedia');
+  const [stages, stats] = await Promise.all([
+    journey ? Stage.find({ journey: journey._id }).sort({ number: 1 }) : [],
+    getAdminDashboardStats(_req.user.id)
+  ]);
+  if (!journey) return res.json({ journey: null, stages, stats, configuration });
+  const journeyData = journey.toObject();
+  if (journeyData.settings?.welcomeMedia) {
+    journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
+    delete journeyData.settings.welcomeMedia;
+  }
+  res.json({ journey: journeyData, stages, stats, configuration });
+});
+
+app.get('/api/admin/journey', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ journey: demo.journey, stages: demo.stages });
+  const journey = await Journey.findOne({ admin: req.user.id }).sort({ createdAt: -1 }).populate('settings.welcomeMedia');
+  if (!journey) return res.json({ journey: null, stages: [] });
+  const stages = await Stage.find({ journey: journey._id }).sort({ number: 1 });
+  const journeyData = journey.toObject();
+  if (journeyData.settings?.welcomeMedia) {
+    journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
+    delete journeyData.settings.welcomeMedia;
+  }
+  res.json({ journey: journeyData, stages });
+});
+
+app.get('/api/admin/gift-hunt/:journeyId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Gift hunt management requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id }).select('_id title status');
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const hunt = await GiftHunt.findOne({ journey: journey._id });
+  if (!hunt) return res.json({ hunt: null, journey });
+  res.json({ ...(await serializeAdminGiftHunt(hunt)), journey });
+});
+
+app.post('/api/admin/gift-hunt/:journeyId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Gift hunt management requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id }).select('_id');
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  if (await GiftHunt.exists({ journey: journey._id })) return res.status(409).json({ message: 'A gift hunt already exists for this journey' });
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : 'THE SECRET GIFT MAP';
+  if (!title || title.length > 120) return res.status(400).json({ message: 'Gift hunt title must be between 1 and 120 characters' });
+  const hunt = await GiftHunt.create({ journey: journey._id, admin: req.user.id, title, gifts: defaultGiftItems() });
+  res.status(201).json({ ...(await serializeAdminGiftHunt(hunt)), journey });
+});
+
+app.patch('/api/admin/gift-hunt/:journeyId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Gift hunt management requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  if (!hunt) return res.status(404).json({ message: 'Gift hunt not found' });
+  const { title, finalMessage, finalReveal, status } = req.body || {};
+  if (title !== undefined) {
+    if (typeof title !== 'string' || !title.trim() || title.trim().length > 120) return res.status(400).json({ message: 'Gift hunt title must be between 1 and 120 characters' });
+    hunt.title = title.trim();
+  }
+  if (finalMessage !== undefined) {
+    if (typeof finalMessage !== 'string' || finalMessage.length > 2000) return res.status(400).json({ message: 'Final message must be 2000 characters or fewer' });
+    hunt.finalMessage = finalMessage.trim();
+  }
+  if (finalReveal !== undefined) {
+    if (!finalReveal || typeof finalReveal !== 'object' || Array.isArray(finalReveal)) return res.status(400).json({ message: 'Final reveal settings are invalid' });
+    if (finalReveal.title !== undefined && (typeof finalReveal.title !== 'string' || finalReveal.title.trim().length > 120)) return res.status(400).json({ message: 'Final reveal title must be 120 characters or fewer' });
+    if (finalReveal.message !== undefined && (typeof finalReveal.message !== 'string' || finalReveal.message.length > 1000)) return res.status(400).json({ message: 'Final reveal message must be 1000 characters or fewer' });
+    if (finalReveal.target !== undefined && !['message', 'final-film'].includes(finalReveal.target)) return res.status(400).json({ message: 'Final reveal target is invalid' });
+    hunt.finalReveal = { ...hunt.finalReveal.toObject(), ...finalReveal };
+  }
+  if (status !== undefined) {
+    if (!['draft', 'published', 'paused'].includes(status)) return res.status(400).json({ message: 'Gift hunt status is invalid' });
+    if (status === 'published') {
+      const activeGifts = hunt.gifts.filter(gift => gift.active).sort((left, right) => left.number - right.number);
+      if (activeGifts.length < 6) return res.status(409).json({ message: 'Add at least six active gifts before publishing' });
+      const incomplete = activeGifts.find((gift, index) => !gift.name.trim()
+        || !gift.privateLocation.trim()
+        || !gift.clue.trim()
+        || !gift.notes.some(note => note.message.trim())
+        || (index < activeGifts.length - 1 && !gift.nextClue.trim()));
+      if (incomplete) return res.status(409).json({ message: `Complete the location, clue, personal note, and next clue for gift ${incomplete.number}` });
+      if (!hunt.finalMessage.trim()) return res.status(409).json({ message: 'Add a final completion message before publishing' });
+    }
+    hunt.status = status;
+  }
+  await hunt.save();
+  res.json(await serializeAdminGiftHunt(hunt));
+});
+
+app.post('/api/admin/gift-hunt/:journeyId/gifts', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Gift hunt management requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  if (!hunt) return res.status(404).json({ message: 'Gift hunt not found' });
+  if (hunt.gifts.length >= 50) return res.status(409).json({ message: 'A hunt can contain up to 50 gift entries' });
+  const gift = {
+    number: hunt.gifts.length + 1,
+    name: `Gift ${hunt.gifts.length + 1}`,
+    notes: [{ heading: 'A little note', message: '', signature: '', order: 0, revealCondition: 'on_unlock' }]
+  };
+  hunt.gifts.push(gift);
+  await hunt.save();
+  res.status(201).json(await serializeAdminGiftHunt(hunt));
+});
+
+app.patch('/api/admin/gift-hunt/:journeyId/gifts/:giftId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Gift hunt management requires MongoDB' });
+  if (!validObjectId(req.params.journeyId) || !validObjectId(req.params.giftId)) return res.status(400).json({ message: 'Gift hunt or gift ID is invalid' });
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  if (!hunt) return res.status(404).json({ message: 'Gift hunt not found' });
+  const gift = hunt.gifts.id(req.params.giftId);
+  if (!gift) return res.status(404).json({ message: 'Gift not found' });
+  const input = req.body || {};
+  const stringFields = { name: 120, privateLocation: 500, clue: 1200, hint: 500, nextClue: 1200 };
+  for (const [field, maximum] of Object.entries(stringFields)) {
+    if (input[field] === undefined) continue;
+    if (typeof input[field] !== 'string' || input[field].length > maximum || (field === 'name' && !input[field].trim())) {
+      return res.status(400).json({ message: `${field} is invalid` });
+    }
+    gift[field] = input[field].trim();
+  }
+  for (const field of ['photoProofRequired', 'ownerApprovalRequired', 'active']) {
+    if (input[field] === undefined) continue;
+    if (typeof input[field] !== 'boolean') return res.status(400).json({ message: `${field} must be true or false` });
+    gift[field] = input[field];
+  }
+  if (input.unlockMode !== undefined) {
+    if (!['automatic', 'manual'].includes(input.unlockMode)) return res.status(400).json({ message: 'Unlock mode is invalid' });
+    gift.unlockMode = input.unlockMode;
+    if (input.unlockMode === 'automatic') {
+      gift.manuallyUnlockedAt = undefined;
+      gift.manuallyUnlockedBy = undefined;
+    }
+  }
+  if (input.previewMediaId !== undefined) {
+    if (input.previewMediaId === null || input.previewMediaId === '') gift.previewMedia = undefined;
+    else {
+      if (!validObjectId(input.previewMediaId)) return res.status(400).json({ message: 'Preview media ID is invalid' });
+      const media = await MediaAsset.exists({
+        _id: input.previewMediaId, journey: hunt.journey, giftItem: gift._id, owner: req.user.id, purpose: 'gift-preview', resourceType: 'image'
+      });
+      if (!media) return res.status(400).json({ message: 'Preview image must be uploaded to this gift' });
+      gift.previewMedia = input.previewMediaId;
+    }
+  }
+  if (input.notes !== undefined) {
+    if (!Array.isArray(input.notes) || input.notes.length > 20) return res.status(400).json({ message: 'A gift can have up to 20 personal notes' });
+    const notes = [];
+    for (const [index, note] of input.notes.entries()) {
+      if (!note || typeof note !== 'object' || Array.isArray(note)) return res.status(400).json({ message: 'A personal note is invalid' });
+      const noteFields = { heading: 120, message: 2000, signature: 120 };
+      for (const [field, maximum] of Object.entries(noteFields)) {
+        if (note[field] !== undefined && (typeof note[field] !== 'string' || note[field].length > maximum)) {
+          return res.status(400).json({ message: `Personal note ${field} is invalid` });
+        }
+      }
+      const revealCondition = note.revealCondition === undefined ? 'on_unlock' : note.revealCondition;
+      if (!['on_unlock', 'on_discovery'].includes(revealCondition)) return res.status(400).json({ message: 'Personal note reveal condition is invalid' });
+      let handwrittenMedia;
+      if (note.handwrittenMediaId) {
+        if (!validObjectId(note.handwrittenMediaId)) return res.status(400).json({ message: 'Handwritten note image ID is invalid' });
+        const media = await MediaAsset.exists({
+          _id: note.handwrittenMediaId,
+          journey: hunt.journey,
+          giftItem: gift._id,
+          giftNote: note._id,
+          owner: req.user.id,
+          purpose: 'gift-note',
+          resourceType: 'image'
+        });
+        if (!media) return res.status(400).json({ message: 'Handwritten image must be uploaded to this personal note' });
+        handwrittenMedia = note.handwrittenMediaId;
+      }
+      notes.push({
+        _id: note._id && validObjectId(String(note._id)) ? note._id : undefined,
+        heading: typeof note.heading === 'string' ? note.heading.trim() : '',
+        message: typeof note.message === 'string' ? note.message.trim() : '',
+        signature: typeof note.signature === 'string' ? note.signature.trim() : '',
+        handwrittenMedia,
+        order: index,
+        revealCondition
+      });
+    }
+    gift.notes = notes;
+  }
+  await hunt.save();
+  res.json(await serializeAdminGiftHunt(hunt));
+});
+
+app.post('/api/admin/gift-hunt/:journeyId/reorder', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Gift hunt management requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  if (!hunt) return res.status(404).json({ message: 'Gift hunt not found' });
+  if (await GiftDiscovery.exists({ hunt: hunt._id })) return res.status(409).json({ message: 'Gift order cannot change after discovery history exists' });
+  const ids = req.body?.giftIds;
+  const currentIds = hunt.gifts.map(gift => String(gift._id));
+  if (!Array.isArray(ids) || ids.length !== currentIds.length || new Set(ids).size !== ids.length
+    || ids.some(id => !validObjectId(id) || !currentIds.includes(id))) {
+    return res.status(400).json({ message: 'Gift order must include each gift exactly once' });
+  }
+  const byId = new Map(hunt.gifts.map(gift => [String(gift._id), gift]));
+  hunt.gifts = ids.map((id, index) => ({ ...byId.get(id).toObject(), number: index + 1 }));
+  await hunt.save();
+  res.json(await serializeAdminGiftHunt(hunt));
+});
+
+app.delete('/api/admin/gift-hunt/:journeyId/gifts/:giftId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Gift hunt management requires MongoDB' });
+  if (!validObjectId(req.params.journeyId) || !validObjectId(req.params.giftId)) return res.status(400).json({ message: 'Gift hunt or gift ID is invalid' });
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  if (!hunt) return res.status(404).json({ message: 'Gift hunt not found' });
+  const gift = hunt.gifts.id(req.params.giftId);
+  if (!gift) return res.status(404).json({ message: 'Gift not found' });
+  if (await GiftDiscovery.exists({ hunt: hunt._id, giftId: gift._id })) gift.active = false;
+  else hunt.gifts.pull({ _id: gift._id });
+  hunt.gifts.filter(item => item.active).sort((left, right) => left.number - right.number).forEach((item, index) => { item.number = index + 1; });
+  await hunt.save();
+  res.json(await serializeAdminGiftHunt(hunt));
+});
+
+app.post('/api/admin/gift-hunt/:journeyId/gifts/:giftId/unlock', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Gift hunt management requires MongoDB' });
+  if (!validObjectId(req.params.journeyId) || !validObjectId(req.params.giftId)) return res.status(400).json({ message: 'Gift hunt or gift ID is invalid' });
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  if (!hunt || hunt.status !== 'published') return res.status(404).json({ message: 'Published gift hunt not found' });
+  const gifts = hunt.gifts.filter(gift => gift.active).sort((left, right) => left.number - right.number);
+  const index = gifts.findIndex(gift => String(gift._id) === req.params.giftId);
+  if (index <= 0 || gifts[index].unlockMode !== 'manual') return res.status(400).json({ message: 'Only the next manually gated gift can be unlocked' });
+  const previous = await GiftDiscovery.findOne({ hunt: hunt._id, giftId: gifts[index - 1]._id, status: 'discovered' });
+  if (!previous) return res.status(409).json({ message: 'The previous gift must be confirmed before unlocking this gift' });
+  gifts[index].manuallyUnlockedAt = new Date();
+  gifts[index].manuallyUnlockedBy = req.user.id;
+  await hunt.save();
+  res.json(await serializeAdminGiftHunt(hunt));
+});
+
+app.get('/api/admin/gift-hunt/:journeyId/gifts/:giftId/preview', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI || !validObjectId(req.params.journeyId) || !validObjectId(req.params.giftId)) {
+    return res.status(400).json({ message: 'Journey or gift ID is invalid' });
+  }
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  const gift = hunt?.gifts.id(req.params.giftId);
+  if (!gift) return res.status(404).json({ message: 'Gift not found' });
+  const context = await getRecipientGiftHuntContextForPreview(hunt, gift);
+  res.json({ gift: context });
+});
+
+app.get('/api/admin/gift-hunt/:journeyId/history', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI || !validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  if (!hunt) return res.status(404).json({ message: 'Gift hunt not found' });
+  const payload = await serializeAdminGiftHunt(hunt);
+  res.json({ discoveries: payload.discoveries });
+});
+
+app.post('/api/admin/gift-hunt/:journeyId/upload-signature', auth('admin'), async (req, res) => {
+  const { giftId, noteId, purpose } = req.body || {};
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ message: 'Cloudinary credentials are required for private gift images' });
+  }
+  if (!validObjectId(req.params.journeyId) || !validObjectId(giftId) || !['gift-preview', 'gift-note'].includes(purpose)) {
+    return res.status(400).json({ message: 'Gift image upload details are invalid' });
+  }
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  const gift = hunt?.gifts.id(giftId);
+  if (!gift) return res.status(404).json({ message: 'Gift not found' });
+  let note;
+  if (purpose === 'gift-note') {
+    note = gift.notes.id(noteId);
+    if (!note) return res.status(404).json({ message: 'Personal note not found' });
+  }
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET
+  });
+  const timestamp = Math.round(Date.now() / 1000);
+  const publicId = crypto.randomUUID();
+  const folder = `secret-journey/journey-${hunt.journey}/admin-${req.user.id}/gift-hunt/gift-${gift._id}/${purpose}${note ? `/note-${note._id}` : ''}`;
+  const allowedFormats = 'jpg,jpeg,png,webp';
+  const signature = cloudinary.utils.api_sign_request({
+    timestamp, folder, public_id: publicId, type: 'authenticated', allowed_formats: allowedFormats
+  }, process.env.CLOUDINARY_API_SECRET);
+  res.json({
+    timestamp, signature, folder, publicId, allowedFormats,
+    cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY, uploadType: 'authenticated'
+  });
+});
+
+app.post('/api/admin/gift-hunt/:journeyId/media/confirm', auth('admin'), async (req, res) => {
+  const { giftId, noteId, purpose, publicId, resourceType = 'image', title } = req.body || {};
+  if (!validObjectId(req.params.journeyId) || !validObjectId(giftId) || !['gift-preview', 'gift-note'].includes(purpose)
+    || resourceType !== 'image' || !isGeneratedPublicId(publicId)) {
+    return res.status(400).json({ message: 'Gift image details are invalid' });
+  }
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  const gift = hunt?.gifts.id(giftId);
+  if (!gift) return res.status(404).json({ message: 'Gift not found' });
+  let note;
+  if (purpose === 'gift-note') {
+    note = gift.notes.id(noteId);
+    if (!note) return res.status(404).json({ message: 'Personal note not found' });
+  }
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ message: 'Cloudinary credentials are required to confirm private gift images' });
+  }
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET
+  });
+  const folder = `secret-journey/journey-${hunt.journey}/admin-${req.user.id}/gift-hunt/gift-${gift._id}/${purpose}${note ? `/note-${note._id}` : ''}`;
+  const cloudAsset = await findVerifiedCloudinaryAsset(publicId, 'image', folder);
+  if (!cloudAsset) return res.status(403).json({ message: 'Image does not belong to this gift and upload purpose' });
+  const validationError = validateGiftImageUpload(cloudAsset);
+  if (validationError) return res.status(validationError.status).json({ message: validationError.message });
+  const asset = await MediaAsset.create({
+    journey: hunt.journey,
+    giftItem: gift._id,
+    giftNote: note?._id,
+    owner: req.user.id,
+    purpose,
+    cloudinaryPublicId: cloudAsset.public_id,
+    format: cloudAsset.format,
+    resourceType: 'image',
+    title: typeof title === 'string' ? title.slice(0, 120) : undefined,
+    approvalStatus: 'approved'
+  });
+  if (purpose === 'gift-preview') gift.previewMedia = asset._id;
+  else note.handwrittenMedia = asset._id;
+  await hunt.save();
+  res.status(201).json({ media: mediaForResponse(asset) });
+});
+
+app.post('/api/admin/gift-hunt/:journeyId/discoveries/:discoveryId/review', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI || !validObjectId(req.params.journeyId) || !validObjectId(req.params.discoveryId)) {
+    return res.status(400).json({ message: 'Journey or discovery ID is invalid' });
+  }
+  const { status, message = '' } = req.body || {};
+  if (!['approved', 'rejected'].includes(status) || typeof message !== 'string' || message.length > 500) {
+    return res.status(400).json({ message: 'Review status or message is invalid' });
+  }
+  const hunt = await GiftHunt.findOne({ journey: req.params.journeyId, admin: req.user.id });
+  if (!hunt) return res.status(404).json({ message: 'Gift hunt not found' });
+  const discovery = await GiftDiscovery.findOne({ _id: req.params.discoveryId, hunt: hunt._id, journey: hunt.journey });
+  if (!discovery || discovery.status !== 'pending_review') return res.status(404).json({ message: 'Pending discovery not found' });
+  discovery.status = status === 'approved' ? 'discovered' : 'rejected';
+  discovery.reviewedAt = new Date();
+  discovery.reviewedBy = req.user.id;
+  discovery.reviewMessage = message.trim();
+  discovery.history.push({ status: discovery.status, message: discovery.reviewMessage, actor: req.user.id });
+  await discovery.save();
+  const activeGifts = hunt.gifts.filter(gift => gift.active);
+  const completed = activeGifts.length > 0 && await Promise.all(activeGifts.map(gift => GiftDiscovery.exists({
+    hunt: hunt._id, giftId: gift._id, status: 'discovered'
+  }))).then(results => results.every(Boolean));
+  if (completed) {
+    hunt.status = 'completed';
+    await hunt.save();
+  }
+  await Notification.create({
+    user: discovery.recipient,
+    title: status === 'approved' ? 'A gift discovery was approved' : 'A gift discovery needs another try',
+    message: discovery.reviewMessage || (status === 'approved' ? 'Your gift discovery is approved. The next clue is ready.' : 'Your gift discovery was not approved yet. You can try again.'),
+    link: '/recipient'
+  });
+  res.json({ discovery: { _id: discovery._id, status: discovery.status, reviewMessage: discovery.reviewMessage }, completed });
+});
+
+app.post('/api/recipient/gift-hunt/:giftId/upload-signature', auth('recipient'), giftUploadRateLimit, async (req, res) => {
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ message: 'Cloudinary credentials are required for private proof uploads' });
+  }
+  if (!validObjectId(req.params.giftId)) return res.status(400).json({ message: 'Gift ID is invalid' });
+  const context = await getRecipientGiftHuntContext(req.user.id);
+  if (context.error) return res.status(403).json({ message: context.error });
+  const gift = context.gifts[context.visibleThrough];
+  if (!gift || context.waitingForManualUnlock || String(gift._id) !== req.params.giftId
+    || context.discoveryByGift.get(String(gift._id))?.status === 'discovered') {
+    return res.status(403).json({ message: 'Proof can only be uploaded for the currently unlocked gift' });
+  }
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET
+  });
+  const timestamp = Math.round(Date.now() / 1000);
+  const publicId = crypto.randomUUID();
+  const folder = `secret-journey/journey-${context.session.journey}/recipient-${req.user.id}/gift-hunt/gift-${gift._id}/gift-proof`;
+  const allowedFormats = 'jpg,jpeg,png,webp';
+  const signature = cloudinary.utils.api_sign_request({
+    timestamp, folder, public_id: publicId, type: 'authenticated', allowed_formats: allowedFormats
+  }, process.env.CLOUDINARY_API_SECRET);
+  res.json({
+    timestamp, signature, folder, publicId, allowedFormats,
+    cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY, uploadType: 'authenticated'
+  });
+});
+
+app.post('/api/recipient/gift-hunt/:giftId/media/confirm', auth('recipient'), giftUploadRateLimit, async (req, res) => {
+  const { publicId, resourceType = 'image' } = req.body || {};
+  if (!validObjectId(req.params.giftId) || resourceType !== 'image' || !isGeneratedPublicId(publicId)) {
+    return res.status(400).json({ message: 'Proof image details are invalid' });
+  }
+  const context = await getRecipientGiftHuntContext(req.user.id);
+  if (context.error) return res.status(403).json({ message: context.error });
+  const gift = context.gifts[context.visibleThrough];
+  if (!gift || context.waitingForManualUnlock || String(gift._id) !== req.params.giftId
+    || context.discoveryByGift.get(String(gift._id))?.status === 'discovered') {
+    return res.status(403).json({ message: 'Proof can only be confirmed for the currently unlocked gift' });
+  }
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ message: 'Cloudinary credentials are required to confirm private proof images' });
+  }
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET
+  });
+  const folder = `secret-journey/journey-${context.session.journey}/recipient-${req.user.id}/gift-hunt/gift-${gift._id}/gift-proof`;
+  const cloudAsset = await findVerifiedCloudinaryAsset(publicId, 'image', folder);
+  if (!cloudAsset) return res.status(403).json({ message: 'Proof image does not belong to this gift and recipient' });
+  const validationError = validateGiftImageUpload(cloudAsset);
+  if (validationError) {
+    return res.status(validationError.status).json({
+      message: validationError.status === 413 ? 'Proof images must be 10 MB or smaller' : validationError.message
+    });
+  }
+  const asset = await MediaAsset.create({
+    journey: context.session.journey,
+    giftItem: gift._id,
+    owner: req.user.id,
+    purpose: 'gift-proof',
+    cloudinaryPublicId: cloudAsset.public_id,
+    format: cloudAsset.format,
+    resourceType: 'image',
+    approvalStatus: 'pending'
+  });
+  res.status(201).json({ mediaId: asset._id });
+});
+
+app.get('/api/recipient/gift-hunt', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'The gift hunt requires a verified database-backed journey' });
+  const context = await getRecipientGiftHuntContext(req.user.id);
+  if (context.error) return res.status(403).json({ message: context.error });
+  res.json(await serializeRecipientGiftHunt(context));
+});
+
+app.post('/api/recipient/gift-hunt/:giftId/confirm', auth('recipient'), giftDiscoveryRateLimit, async (req, res) => {
+  if (!process.env.MONGODB_URI || !validObjectId(req.params.giftId)) return res.status(400).json({ message: 'Gift ID is invalid' });
+  const context = await getRecipientGiftHuntContext(req.user.id);
+  if (context.error) return res.status(403).json({ message: context.error });
+  if (context.hunt.status !== 'published') return res.status(409).json({ message: 'The gift hunt is not accepting discoveries' });
+  const gift = context.gifts[context.visibleThrough];
+  if (!gift || context.waitingForManualUnlock || String(gift._id) !== req.params.giftId
+    || context.discoveryByGift.get(String(gift._id))?.status === 'discovered') {
+    return res.status(403).json({ message: 'This gift is not currently unlocked' });
+  }
+  const proofMediaId = req.body?.proofMediaId;
+  let proofMedia;
+  if (proofMediaId) {
+    if (!validObjectId(proofMediaId)) return res.status(400).json({ message: 'Proof media ID is invalid' });
+    proofMedia = await MediaAsset.findOne({
+      _id: proofMediaId, journey: context.session.journey, giftItem: gift._id,
+      owner: req.user.id, purpose: 'gift-proof', resourceType: 'image'
+    }).select('_id');
+    if (!proofMedia) return res.status(400).json({ message: 'Proof must be uploaded for the currently unlocked gift' });
+  }
+  if (gift.photoProofRequired && !proofMedia) return res.status(400).json({ message: 'A photo of the found gift is required' });
+  const nextStatus = gift.ownerApprovalRequired ? 'pending_review' : 'discovered';
+  let discovery = context.discoveryByGift.get(String(gift._id));
+  if (discovery && discovery.status !== 'rejected') return res.status(409).json({ message: 'This gift discovery was already submitted' });
+  if (discovery) {
+    discovery.status = nextStatus;
+    discovery.proofMedia = proofMedia?._id;
+    discovery.confirmedAt = new Date();
+    discovery.reviewedAt = undefined;
+    discovery.reviewedBy = undefined;
+    discovery.reviewMessage = '';
+    discovery.history.push({ status: nextStatus, actor: req.user.id });
+  } else {
+    discovery = new GiftDiscovery({
+      hunt: context.hunt._id, journey: context.session.journey, giftId: gift._id,
+      recipient: req.user.id, status: nextStatus, proofMedia: proofMedia?._id,
+      confirmedAt: new Date(), history: [{ status: nextStatus, actor: req.user.id }]
+    });
+  }
+  try {
+    await discovery.save();
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: 'This gift discovery was already submitted' });
+    throw error;
+  }
+  if (nextStatus === 'pending_review') {
+    await Notification.create({
+      user: context.hunt.admin,
+      title: 'A gift discovery needs review',
+      message: `Gift ${gift.number} is ready for your approval.`,
+      link: '/admin#gift-map'
+    });
+  } else {
+    const allDiscovered = context.gifts.every(item =>
+      String(item._id) === String(gift._id) || context.discoveryByGift.get(String(item._id))?.status === 'discovered'
+    );
+    if (allDiscovered) {
+      context.hunt.status = 'completed';
+      await context.hunt.save();
+    }
+  }
+  res.status(201).json({ discovery: { _id: discovery._id, status: discovery.status, confirmedAt: discovery.confirmedAt } });
+});
+
+app.get('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
+  const stage = await Stage.findById(req.params.stageId)
+    .populate('instructionMedia')
+    .populate('coverMedia')
+    .populate('flyerMedia')
+    .populate('letter.imageMedia');
+  if (!stage) return res.status(404).json({ message: 'Stage not found' });
+  const journey = await Journey.findOne({ _id: stage.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to view this stage' });
+  res.json({ stage: stageForResponse(stage, false, true) });
+});
+
+app.post('/api/admin/journey', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Configure MONGODB_URI before creating a production journey' });
+  const { title, recipientName, recipientEmail } = req.body || {};
+  if (!title?.trim() || !recipientName?.trim()) return res.status(400).json({ message: 'Journey title and recipient name are required' });
+  const journey = await Journey.create({ title: title.trim(), recipientName: recipientName.trim(), recipientEmail: recipientEmail?.toLowerCase(), admin: req.user.id, status: 'draft' });
+  res.status(201).json(journey);
+});
+
+app.patch('/api/admin/journey/:journeyId/status', auth('admin'), async (req, res) => {
+  const { status } = req.body || {};
+  if (!['active', 'paused', 'completed'].includes(status)) return res.status(400).json({ message: 'Journey status is invalid' });
+  const journey = await Journey.findOneAndUpdate({ _id: req.params.journeyId, admin: req.user.id }, { $set: { status } }, { returnDocument: 'after' });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  res.json(journey);
+});
+
+app.patch('/api/admin/journey/:journeyId', auth('admin'), async (req, res) => {
+  const { title, recipientName, recipientEmail, minimumParticipants, welcomeVideo } = req.body || {};
+  const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  if (title !== undefined) {
+    if (!title.trim()) return res.status(400).json({ message: 'Journey title cannot be empty' });
+    journey.title = title.trim();
+  }
+  if (recipientName !== undefined) {
+    if (!recipientName.trim()) return res.status(400).json({ message: 'Recipient name cannot be empty' });
+    journey.recipientName = recipientName.trim();
+  }
+  if (recipientEmail !== undefined) {
+    journey.recipientEmail = recipientEmail ? recipientEmail.toLowerCase() : undefined;
+  }
+  if (minimumParticipants !== undefined) journey.settings.minimumParticipants = Math.max(1, Number(minimumParticipants) || 4);
+  if (welcomeVideo !== undefined) journey.settings.welcomeVideo = welcomeVideo;
+  await journey.save();
+  res.json(journey);
+});
+
+app.post('/api/admin/stages', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Configure MONGODB_URI before creating stages' });
+  const { journeyId, title, subtitle, description, participantRequirement, requiredUploads, status, letter, quiz } = req.body || {};
+  if (!title?.trim()) return res.status(400).json({ message: 'Stage title is required' });
+  if (status !== undefined && !['draft', 'active', 'locked'].includes(status)) return res.status(400).json({ message: 'Stage status is invalid' });
+  if (requiredUploads !== undefined && (!Number.isInteger(Number(requiredUploads)) || Number(requiredUploads) < 0 || Number(requiredUploads) > 20)) return res.status(400).json({ message: 'Required uploads must be a whole number between 0 and 20' });
+  if (participantRequirement !== undefined && (!Number.isInteger(Number(participantRequirement)) || Number(participantRequirement) < 0 || Number(participantRequirement) > 20)) return res.status(400).json({ message: 'Required participants must be a whole number between 0 and 20' });
+  if (quiz !== undefined && (!quiz || !Array.isArray(quiz.questions))) return res.status(400).json({ message: 'Quiz configuration must include a questions list' });
+  const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const number = await Stage.countDocuments({ journey: journey._id }) + 1;
+  const stage = await Stage.create({
+    journey: journey._id, number, title: title.trim(), subtitle, description,
+    participantRequirement: Number(participantRequirement) || 0,
+    requiredUploads: Number(requiredUploads) || 0,
+    letter, quiz,
+    status: status || (number === 1 ? 'active' : 'locked')
+  });
+  res.status(201).json(stage);
+});
+
+app.post('/api/admin/stages/:stageId/duplicate', auth('admin'), async (req, res) => {
+  const source = await Stage.findById(req.params.stageId);
+  if (!source) return res.status(404).json({ message: 'Stage not found' });
+  const journey = await Journey.findOne({ _id: source.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to duplicate this stage' });
+  const number = await Stage.countDocuments({ journey: journey._id }) + 1;
+  const sourceData = source.toObject();
+  delete sourceData._id;
+  delete sourceData.__v;
+  delete sourceData.createdAt;
+  delete sourceData.updatedAt;
+  delete sourceData.coverMedia;
+  delete sourceData.flyerMedia;
+  delete sourceData.instructionMedia;
+  if (sourceData.letter) delete sourceData.letter.imageMedia;
+  const duplicate = await Stage.create({
+    ...sourceData,
+    number,
+    title: `${source.title} (copy)`,
+    status: 'draft'
+  });
+  res.status(201).json(duplicate);
+});
+
+app.patch('/api/admin/stages/:stageId/status', auth('admin'), async (req, res) => {
+  const { status } = req.body || {};
+  if (!['draft', 'active', 'locked'].includes(status)) return res.status(400).json({ message: 'Stage status must be draft, active, or locked' });
+  const stage = await Stage.findById(req.params.stageId);
+  if (!stage) return res.status(404).json({ message: 'Stage not found' });
+  const journey = await Journey.findOne({ _id: stage.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to update this stage' });
+  if (stage.status === 'completed') return res.status(409).json({ message: 'Completed stages cannot be relocked or republished' });
+  if (status === 'active') {
+    await Stage.updateMany({ journey: journey._id, status: 'active', _id: { $ne: stage._id } }, { $set: { status: 'locked' } });
+  }
+  stage.status = status;
+  await stage.save();
+  res.json({ id: stage._id, status: stage.status });
+});
+
+app.patch('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'MongoDB is required to edit stages' });
+  const stage = await Stage.findById(req.params.stageId);
+  if (!stage) return res.status(404).json({ message: 'Stage not found' });
+  const journey = await Journey.findOne({ _id: stage.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to edit this stage' });
+  const { title, subtitle, description, coverImage, instructionVideo, participantRequirement, requiredUploads, unlockRequirements, letter, quiz } = req.body || {};
+  if (title !== undefined) {
+    if (!title.trim()) return res.status(400).json({ message: 'Stage title cannot be empty' });
+    stage.title = title.trim();
+  }
+  if (subtitle !== undefined) stage.subtitle = subtitle;
+  if (description !== undefined) stage.description = description;
+  if (coverImage !== undefined) stage.coverImage = coverImage;
+  if (instructionVideo !== undefined) stage.instructionVideo = instructionVideo;
+  if (participantRequirement !== undefined) stage.participantRequirement = Math.max(0, Number(participantRequirement) || 0);
+  if (requiredUploads !== undefined) {
+    if (!Number.isInteger(Number(requiredUploads)) || Number(requiredUploads) < 0 || Number(requiredUploads) > 20) return res.status(400).json({ message: 'Required uploads must be a whole number between 0 and 20' });
+    stage.requiredUploads = Number(requiredUploads);
+  }
+  if (unlockRequirements !== undefined) stage.unlockRequirements = unlockRequirements;
+  if (letter !== undefined) {
+    const nextLetter = { ...(stage.letter?.toObject?.() || {}), ...letter };
+    if (letter.imageMedia !== undefined) {
+      const imageMedia = await MediaAsset.findOne({ _id: letter.imageMedia, journey: journey._id, stage: stage._id, owner: req.user.id, purpose: 'letter' });
+      if (!imageMedia) return res.status(400).json({ message: 'Letter image must be uploaded to this chapter by this admin' });
+      nextLetter.imageMedia = imageMedia._id;
+    }
+    stage.letter = nextLetter;
+  }
+  if (req.body.coverMedia !== undefined) {
+    const coverMedia = await MediaAsset.findOne({ _id: req.body.coverMedia, journey: journey._id, stage: stage._id, owner: req.user.id, purpose: 'cover' });
+    if (!coverMedia) return res.status(400).json({ message: 'Cover image must be uploaded to this chapter by this admin' });
+    stage.coverMedia = coverMedia._id;
+  }
+  if (req.body.instructionMedia !== undefined) {
+    const instructionMedia = await MediaAsset.findOne({ _id: req.body.instructionMedia, journey: journey._id, stage: stage._id, owner: req.user.id, purpose: 'instruction' });
+    if (!instructionMedia) return res.status(400).json({ message: 'Instruction video must be uploaded to this chapter by this admin' });
+    stage.instructionMedia = instructionMedia._id;
+  }
+  if (quiz !== undefined) stage.quiz = quiz;
+  await stage.save();
+  const safeStage = stage.toObject();
+  if (safeStage.quiz?.questions) safeStage.quiz.questions = safeStage.quiz.questions.map(({ answer, ...question }) => question);
+  res.json(safeStage);
+});
+
+app.delete('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
+  const stage = await Stage.findById(req.params.stageId);
+  if (!stage) return res.status(404).json({ message: 'Stage not found' });
+  const journey = await Journey.findOne({ _id: stage.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to delete this chapter' });
+  const used = await Promise.all([
+    Submission.exists({ stage: stage._id }),
+    FamilyParticipant.exists({ stage: stage._id }),
+    LetterProgress.exists({ stage: stage._id }),
+    QuizAttempt.exists({ stage: stage._id }),
+    MediaAsset.exists({ stage: stage._id })
+  ]);
+  if (used.some(Boolean)) return res.status(409).json({ message: 'This chapter already has activity or media and cannot be deleted. Keep it locked instead.' });
+  await stage.deleteOne();
+  const laterStages = await Stage.find({ journey: journey._id, number: { $gt: stage.number } }).sort({ number: 1 });
+  await Promise.all(laterStages.map((laterStage, index) => Stage.updateOne({ _id: laterStage._id }, { $set: { number: stage.number + index } })));
+  if (stage.status === 'active' && stage.number === 1) {
+    await Stage.updateOne({ journey: journey._id, number: 1 }, { $set: { status: 'active' } });
+  }
+  res.status(204).end();
+});
+
+app.post('/api/admin/upload/signature', auth('admin'), async (req, res) => {
+  const { journeyId, stageId, purpose } = req.body || {};
+  if (!['instruction', 'letter', 'cover', 'flyer', 'welcome', 'final-film'].includes(purpose)) return res.status(400).json({ message: 'Upload purpose is invalid' });
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ message: 'Cloudinary credentials are required for uploads' });
+  }
+  const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  let stage;
+  if (purpose !== 'welcome' && purpose !== 'final-film') {
+    stage = await Stage.findOne({ _id: stageId, journey: journey._id });
+    if (!stage) return res.status(404).json({ message: 'Stage not found' });
+  }
+  if (purpose === 'final-film' && !await FinalFilm.exists({ journey: journey._id })) {
+    return res.status(409).json({ message: 'Save the final-film manifest before uploading the rendered video' });
+  }
+  cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
+  const timestamp = Math.round(Date.now() / 1000);
+  const folder = `secret-journey/journey-${journey._id}/admin-${req.user.id}/${purpose}${stage ? `/stage-${stage._id}` : ''}`;
+  const publicId = crypto.randomUUID();
+  const allowedFormats = purpose === 'instruction' || purpose === 'welcome' || purpose === 'final-film' ? 'mp4,mov,webm' : 'jpg,jpeg,png,webp';
+  const signature = cloudinary.utils.api_sign_request({ timestamp, folder, public_id: publicId, type: 'authenticated', allowed_formats: allowedFormats }, process.env.CLOUDINARY_API_SECRET);
+  res.json({ timestamp, signature, folder, publicId, allowedFormats, cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY, uploadType: 'authenticated' });
+});
+
+app.post('/api/admin/media/confirm', auth('admin'), async (req, res) => {
+  const { journeyId, stageId, purpose, publicId, resourceType, title } = req.body || {};
+  if (!['instruction', 'letter', 'cover', 'flyer', 'welcome', 'final-film'].includes(purpose)) return res.status(400).json({ message: 'Upload purpose is invalid' });
+  const expectedResourceType = purpose === 'instruction' || purpose === 'welcome' || purpose === 'final-film' ? 'video' : 'image';
+  if (!isGeneratedPublicId(publicId) || resourceType !== expectedResourceType) return res.status(400).json({ message: 'The asset identifier or type does not match the selected upload purpose' });
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ message: 'Cloudinary credentials are required to confirm uploads' });
+  }
+  const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  let stage;
+  if (purpose !== 'welcome' && purpose !== 'final-film') {
+    stage = await Stage.findOne({ _id: stageId, journey: journey._id });
+    if (!stage) return res.status(404).json({ message: 'Stage not found' });
+  }
+  if (purpose === 'final-film' && !await FinalFilm.exists({ journey: journey._id })) {
+    return res.status(409).json({ message: 'Save the final-film manifest before confirming the rendered video' });
+  }
+  cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
+  const expectedFolder = `secret-journey/journey-${journey._id}/admin-${req.user.id}/${purpose}${stage ? `/stage-${stage._id}` : ''}`;
+  const cloudAsset = await findVerifiedCloudinaryAsset(publicId, resourceType, expectedFolder);
+  if (!cloudAsset) {
+    return res.status(403).json({ message: 'Asset does not belong to this journey and upload purpose' });
+  }
+  if (Number(cloudAsset.bytes) > 100 * 1024 * 1024) return res.status(413).json({ message: 'Media must be 100 MB or smaller' });
+  const asset = await MediaAsset.create({
+    journey: journey._id, stage: stage?._id, owner: req.user.id, purpose,
+    cloudinaryPublicId: cloudAsset.public_id, format: cloudAsset.format,
+    resourceType, durationSeconds: resourceType === 'video' ? Number(cloudAsset.duration) || undefined : undefined,
+    title, approvalStatus: 'approved'
+  });
+  if (stage && purpose === 'instruction') stage.instructionMedia = asset._id;
+  if (stage && purpose === 'cover') stage.coverMedia = asset._id;
+  if (stage && purpose === 'flyer') stage.flyerMedia = asset._id;
+  if (stage && purpose === 'letter') stage.letter.imageMedia = asset._id;
+  if (stage) await stage.save();
+  if (purpose === 'welcome') {
+    journey.settings.welcomeMedia = asset._id;
+    await journey.save();
+  }
+  res.status(201).json(mediaForResponse(asset));
+});
+
+app.post('/api/admin/qr', auth('admin'), async (req, res) => {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const { journeyId, expiresAt, verificationCode } = req.body || {};
+  if (!verificationCode || verificationCode.length < 10) return res.status(400).json({ message: 'A private verification code of at least 10 characters is required' });
+  let expirationDate;
+  if (expiresAt) {
+    expirationDate = new Date(expiresAt);
+    if (Number.isNaN(expirationDate.getTime()) || expirationDate <= new Date()) return res.status(400).json({ message: 'Expiry must be a valid future date' });
+  }
+  let invitation;
+  if (!process.env.MONGODB_URI) {
+    invitation = { _id: 'demo-qr', journeyId: journeyId || demo.journey._id, expiresAt };
+  } else {
+    if (!journeyId) return res.status(400).json({ message: 'A journey is required to generate an invitation' });
+    const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
+    if (!journey) return res.status(404).json({ message: 'Journey not found' });
+    if (journey.status !== 'active') return res.status(409).json({ message: 'Activate the journey before generating an invitation' });
+    if (!await Stage.exists({ journey: journey._id, status: 'active' })) return res.status(409).json({ message: 'Publish an available stage before generating an invitation' });
+    invitation = await QRInvitation.create({
+      journey: journeyId,
+      tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
+      verificationCodeHash: crypto.createHash('sha256').update(verificationCode).digest('hex'),
+      expiresAt: expirationDate
+    });
+  }
+  const recipientUrl = `${process.env.CLIENT_ORIGIN || 'http://localhost:5173'}/invite/${token}`;
+  const svg = await qrcode.toString(recipientUrl, { type: 'svg', width: 480, margin: 2 });
+  const png = await qrcode.toDataURL(recipientUrl, { width: 480, margin: 2 });
+  res.status(201).json({ invitationId: invitation._id, recipientUrl, svg, png, expiresAt: expirationDate || null });
+});
+
+app.get('/api/admin/qr', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ invitations: [] });
+  const journeys = await Journey.find({ admin: req.user.id }).select('_id');
+  const invitations = await QRInvitation.find({ journey: { $in: journeys.map(j => j._id) } }).select('-tokenHash -verificationCodeHash').sort({ createdAt: -1 }).populate('journey', 'title');
+  res.json({ invitations });
+});
+
+app.post('/api/invitations/:token/scan', async (req, res) => {
+  const token = req.params.token;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return res.status(400).json({ message: 'Invalid invitation' });
+  if (process.env.MONGODB_URI) {
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const invitation = await QRInvitation.findOne({ tokenHash, revokedAt: { $exists: false }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).populate('journey');
+    if (!invitation) return res.status(404).json({ message: 'Invitation is invalid, expired or revoked' });
+    if (invitation.usedAt) return res.status(409).json({ message: 'This invitation has already been claimed. Sign in to continue.' });
+    if (invitation.journey.status !== 'active') return res.status(403).json({ message: 'This journey is not active yet' });
+    const now = new Date();
+    const device = getDeviceCategory(req.headers['user-agent'] || '');
+    const pendingSession = await JourneySession.findOne({
+      journey: invitation.journey._id, qrInvitation: invitation._id, device,
+      verifiedAt: { $exists: false }, scanStatus: 'scanned'
+    }).sort({ createdAt: -1 });
+    if (!pendingSession) {
+      invitation.scans.push({ at: now, device });
+      if (invitation.scans.length > 100) invitation.scans.splice(0, invitation.scans.length - 100);
+      await invitation.save();
+      await JourneySession.create({ journey: invitation.journey._id, qrInvitation: invitation._id, device, scanStatus: 'scanned' });
+      await Notification.create({ user: invitation.journey.admin, title: 'Invitation scanned', message: 'A recipient opened the private journey invitation.', link: '/admin' });
+    }
+    return res.json({ requiresVerification: true });
+  }
+  return res.json({ requiresVerification: true });
+});
+
+app.post('/api/invitations/:token/verify', async (req, res) => {
+  const { email, invitationCode, password } = req.body || {};
+  if (!email) return res.status(400).json({ message: 'Verification email is required' });
+  if (!invitationCode || typeof invitationCode !== 'string') return res.status(400).json({ message: 'Private invitation code is required' });
+  if (process.env.MONGODB_URI) {
+    const tokenHash = crypto.createHash('sha256').update(req.params.token).digest('hex');
+    const invitation = await QRInvitation.findOne({ tokenHash, revokedAt: { $exists: false }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).populate('journey');
+    if (!invitation) return res.status(404).json({ message: 'Invitation is invalid, expired or revoked' });
+    if (invitation.usedAt) return res.status(409).json({ message: 'This invitation has already been claimed. Sign in to continue.' });
+    if (invitation.journey.recipientEmail && invitation.journey.recipientEmail.toLowerCase() !== email.toLowerCase()) {
+      return res.status(403).json({ message: 'This invitation was issued to a different email address' });
+    }
+    if (invitation.journey.status !== 'active') return res.status(403).json({ message: 'This journey is not active yet' });
+    if (!invitation.verificationCodeHash) return res.status(403).json({ message: 'This invitation has no verification code configured' });
+    const submittedHash = crypto.createHash('sha256').update(invitationCode).digest();
+    const expectedHash = Buffer.from(invitation.verificationCodeHash, 'hex');
+    if (submittedHash.length !== expectedHash.length || !crypto.timingSafeEqual(submittedHash, expectedHash)) {
+      return res.status(403).json({ message: 'Invalid private invitation code' });
+    }
+    const pendingSession = await JourneySession.findOne({
+      journey: invitation.journey._id, qrInvitation: invitation._id,
+      verifiedAt: { $exists: false }, scanStatus: 'scanned'
+    }).sort({ createdAt: -1 });
+    if (!pendingSession) return res.status(403).json({ message: 'Scan this invitation before verifying it' });
+    let user = await User.findOne({ email: email.toLowerCase() }).select('+authVersion');
+    if (user && user.role !== 'recipient') return res.status(409).json({ message: 'This email is already registered for another account role' });
+    if (!user && (!password || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72)) return res.status(400).json({ message: 'Choose a recipient password of 12–72 bytes' });
+    if (!user) user = await User.create({ name: invitation.journey.recipientName, email: email.toLowerCase(), passwordHash: await bcrypt.hash(password, 12), role: 'recipient' });
+    const claimedInvitation = await QRInvitation.findOneAndUpdate(
+      { _id: invitation._id, usedAt: { $exists: false } },
+      { $set: { usedAt: new Date(), verifiedRecipient: user._id } },
+      { returnDocument: 'after' }
+    );
+    if (!claimedInvitation) return res.status(409).json({ message: 'This invitation has already been claimed. Sign in to continue.' });
+    const session = await JourneySession.findOneAndUpdate(
+      { _id: pendingSession._id, verifiedAt: { $exists: false } },
+      { $set: { recipient: user._id, verifiedEmail: email.toLowerCase(), verifiedAt: new Date(), scanStatus: 'verified' } },
+      { sort: { createdAt: -1 }, returnDocument: 'after' }
+    );
+    if (!session) return res.status(403).json({ message: 'Scan this invitation before verifying it' });
+    await Notification.create({
+      user: invitation.journey.admin,
+      title: 'Recipient verified',
+      message: `The invitation for ${invitation.journey.recipientName} was claimed.`,
+      link: '/admin#recipients'
+    });
+    establishSession(res, user);
+    return res.json({ user: { id: user._id, name: user.name, email: user.email, role: 'recipient' } });
+  }
+  const user = { _id: 'demo-recipient', name: 'My Favorite Person', email, role: 'recipient' };
+  establishSession(res, user);
+  res.json({ user: { id: user._id, name: user.name, email, role: 'recipient' } });
+});
+
+app.get('/api/recipient/journey', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ journey: demo.journey, stages: demo.stages });
+  const session = await JourneySession.findOne({ recipient: req.user.id, verifiedAt: { $exists: true } }).sort({ verifiedAt: -1 });
+  if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
+  const [journey, stages, finalFilm, giftHunt] = await Promise.all([
+    Journey.findById(session.journey).select('title recipientName status settings').populate('settings.welcomeMedia'),
+    Stage.find({ journey: session.journey }).sort({ number: 1 }).select('-quiz.questions.answer').populate('instructionMedia').populate('coverMedia').populate('flyerMedia').populate('letter.imageMedia'),
+    FinalFilm.findOne({ journey: session.journey }).select('publishedAt renderedAsset.mediaAsset'),
+    GiftHunt.findOne({ journey: session.journey }).select('status finalReveal.target')
+  ]);
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  if (journey.status !== 'active') return res.status(403).json({ message: 'This journey is currently unavailable' });
+  const journeyData = journey.toObject();
+  if (journeyData.settings?.welcomeMedia) {
+    journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
+    delete journeyData.settings.welcomeMedia;
+  }
+  const decoratedStages = await Promise.all(stages.map(async stage => {
+    if (stage.status === 'locked' || stage.status === 'draft') {
+      return { _id: stage._id, number: stage.number, status: 'locked' };
+    }
+    const [letterProgress, latestAttempt, approvedParticipants, latestSubmission] = await Promise.all([
+      LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }).select('scrollProgress markedRead secondsSpent'),
+      QuizAttempt.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }).sort({ createdAt: -1 }).select('earnedMarks totalMarks passed reviewStatus attemptNumber'),
+      FamilyParticipant.countDocuments({ journey: session.journey, stage: stage._id, status: 'approved' }),
+      Submission.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }).sort({ createdAt: -1 }).select('status history')
+    ]);
+    const result = stageForResponse(stage, true);
+    return { ...result, letterProgress, latestAttempt, approvedParticipants, latestSubmission };
+  }));
+  const renderedAssetExists = finalFilm?.publishedAt && finalFilm.renderedAsset?.mediaAsset
+    ? await MediaAsset.exists({
+      _id: finalFilm.renderedAsset.mediaAsset,
+      journey: session.journey,
+      purpose: 'final-film',
+      resourceType: 'video',
+      approvalStatus: 'approved'
+    })
+    : false;
+  const giftHuntAllowsFinalFilm = giftHunt?.finalReveal?.target !== 'final-film' || giftHunt.status === 'completed';
+  journeyData.finalRevealAvailable = Boolean(stages.length && stages.every(stage => stage.status === 'completed') && renderedAssetExists && giftHuntAllowsFinalFilm);
+  res.json({ journey: journeyData, stages: decoratedStages });
+});
+
+app.post('/api/recipient/welcome-progress', auth('recipient'), async (req, res) => {
+  const { currentTime, duration } = req.body || {};
+  if (!Number.isFinite(Number(currentTime)) || !Number.isFinite(Number(duration)) || Number(currentTime) < 0 || Number(duration) <= 0 || Number(currentTime) > Number(duration) + 1) {
+    return res.status(400).json({ message: 'Valid welcome video playback progress is required' });
+  }
+  const session = await getRecipientJourneySession(req.user.id);
+  if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
+  const journey = await Journey.findById(session.journey).select('admin settings.welcomeMedia');
+  if (!journey?.settings?.welcomeMedia) return res.status(404).json({ message: 'No welcome video is configured for this journey' });
+  const welcomeMedia = await MediaAsset.findOne({ _id: journey.settings.welcomeMedia, journey: journey._id, purpose: 'welcome' }).select('durationSeconds');
+  if (!welcomeMedia?.durationSeconds) return res.status(503).json({ message: 'The welcome video needs valid duration metadata before progress can be recorded' });
+  const now = new Date();
+  const previousProgress = Number(session.welcomeVideoProgressSeconds || 0);
+  const elapsed = session.welcomeVideoLastUpdateAt
+    ? Math.min(15, Math.max(0, Math.floor((now.getTime() - session.welcomeVideoLastUpdateAt.getTime()) / 1000)))
+    : 0;
+  const currentPlayback = Number(currentTime);
+  const durationSeconds = Number(welcomeMedia.durationSeconds);
+  if (Math.abs(Number(duration) - durationSeconds) > 2) return res.status(400).json({ message: 'Playback duration does not match the configured welcome video' });
+  const playedContinuously = currentPlayback <= previousProgress + elapsed + 2;
+  session.welcomeVideoProgressSeconds = Math.max(previousProgress, Math.min(currentPlayback, durationSeconds));
+  session.welcomeVideoDurationSeconds = durationSeconds;
+  session.welcomeVideoWatchedSeconds = Number(session.welcomeVideoWatchedSeconds || 0) + (playedContinuously ? elapsed : 0);
+  session.welcomeVideoLastUpdateAt = now;
+  const completed = Boolean(session.welcomeVideoCompletedAt)
+    || (session.welcomeVideoProgressSeconds >= durationSeconds - 1 && session.welcomeVideoWatchedSeconds >= durationSeconds * 0.8);
+  if (completed && !session.welcomeVideoCompletedAt) {
+    session.welcomeVideoCompletedAt = now;
+    await Notification.create({
+      user: journey.admin,
+      title: 'Welcome video completed',
+      message: `${req.user.name} finished the welcome video.`,
+      link: '/admin'
+    });
+  }
+  await session.save();
+  res.json({
+    progressSeconds: session.welcomeVideoProgressSeconds,
+    watchedSeconds: session.welcomeVideoWatchedSeconds,
+    durationSeconds,
+    completed,
+    completedAt: session.welcomeVideoCompletedAt || null
+  });
+});
+
+app.get('/api/recipient/stages/:stageId', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) {
+    const stage = demo.stages.find(item => item._id === req.params.stageId);
+    return stage ? res.json({ stage }) : res.status(404).json({ message: 'Stage not found' });
+  }
+  const access = await getRecipientStage(req.user.id, req.params.stageId);
+  if (access.error) return res.status(403).json({ message: access.error });
+  const { stage, session } = access;
+  if (!['active', 'completed'].includes(stage.status)) return res.status(403).json({ message: 'This chapter is still locked' });
+  const [letterProgress, participantCount, participants, submission, latestAttempt] = await Promise.all([
+    LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }),
+    FamilyParticipant.countDocuments({ journey: session.journey, stage: stage._id, status: 'approved' }),
+    FamilyParticipant.find({ journey: session.journey, stage: stage._id }).select('name nickname status personalMessage createdAt').sort({ createdAt: 1 }),
+    Submission.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }).sort({ createdAt: -1 }),
+    QuizAttempt.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }).sort({ createdAt: -1 }).select('earnedMarks totalMarks passed reviewStatus attemptNumber')
+  ]);
+  const safeStage = stageForResponse(stage, true);
+  res.json({ stage: safeStage, letterProgress, participantCount, participants, submission, latestAttempt });
+});
+
+app.get('/api/recipient/quizzes/:stageId', auth('recipient'), async (req, res) => {
+  const access = await getRecipientStage(req.user.id, req.params.stageId, true);
+  if (access.error) return res.status(403).json({ message: access.error });
+  const { stage, session } = access;
+  if (!stage.quiz?.questions?.length) return res.status(404).json({ message: 'This chapter has no quiz' });
+  const progress = await LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id });
+  if (stage.letter?.paragraphs?.length && !progress?.markedRead) return res.status(403).json({ message: 'Read the letter before starting its quiz' });
+  const attempts = await QuizAttempt.countDocuments({ journey: session.journey, stage: stage._id, recipient: req.user.id });
+  const questions = stage.quiz.questions.map(({ _id, prompt, type, options, marks, hint }) => ({ id: _id, prompt, type, options, marks, hint }));
+  res.json({ questions, attemptsUsed: attempts, attemptsRemaining: Math.max(0, Number(stage.quiz.maxAttempts || 3) - attempts), passingMarks: stage.quiz.passingMarks });
+});
+
+app.post('/api/recipient/stages/:stageId/submit', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ status: 'submitted', stageId: req.params.stageId, media: req.body.media || [] });
+  const session = await JourneySession.findOne({ recipient: req.user.id, verifiedAt: { $exists: true } }).sort({ verifiedAt: -1 });
+  if (!session) return res.status(403).json({ message: 'Verified journey access is required' });
+  const stage = await Stage.findOne({ _id: req.params.stageId, journey: session.journey, status: 'active' });
+  if (!stage) return res.status(403).json({ message: 'This stage is not currently available' });
+  if (stage.letter?.paragraphs?.length) {
+    const progress = await LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id });
+    if (!progress?.markedRead) return res.status(400).json({ message: 'Mark the stage letter as read before submitting' });
+  }
+  if (stage.quiz?.questions?.length) {
+    const passedAttempt = await QuizAttempt.exists({ journey: session.journey, stage: stage._id, recipient: req.user.id, passed: true });
+    if (!passedAttempt) return res.status(400).json({ message: 'Pass the chapter quiz before submitting' });
+  }
+  const activeSubmission = await Submission.exists({
+    journey: session.journey, stage: stage._id, recipient: req.user.id,
+    status: { $in: ['submitted', 'pending_review'] }
+  });
+  if (activeSubmission) return res.status(409).json({ message: 'This chapter is already waiting for review' });
+  const approvedParticipants = await FamilyParticipant.countDocuments({ journey: session.journey, stage: stage._id, status: 'approved' });
+  if (approvedParticipants < Number(stage.participantRequirement || 0)) return res.status(400).json({ message: `${approvedParticipants}/${stage.participantRequirement} approved participants collected` });
+  const mediaIds = Array.isArray(req.body.media) ? req.body.media : [];
+  if (new Set(mediaIds.map(String)).size !== mediaIds.length) return res.status(400).json({ message: 'A memory can only be included once in a submission' });
+  const ownedMedia = await MediaAsset.find({ _id: { $in: mediaIds }, owner: req.user.id, journey: session.journey, stage: stage._id }).select('_id');
+  if (ownedMedia.length !== mediaIds.length) return res.status(400).json({ message: 'Submission contains media not uploaded to this stage' });
+  if (ownedMedia.length < Number(stage.requiredUploads || 0)) return res.status(400).json({ message: `${ownedMedia.length}/${stage.requiredUploads} required memories uploaded` });
+  const submission = await Submission.create({ journey: session.journey, stage: stage._id, recipient: req.user.id, status: 'submitted', media: mediaIds, history: [{ status: 'submitted' }] });
+  const journey = await Journey.findById(session.journey).select('admin');
+  if (journey) await Notification.create({ user: journey.admin, title: 'A chapter was submitted', message: `Stage ${stage.number}: ${stage.title} is ready for review.`, stage: stage._id, link: '/admin' });
+  res.status(201).json(submission);
+});
+
+app.post('/api/recipient/upload/signature', auth('recipient'), async (req, res) => {
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ message: 'Cloudinary credentials are required for uploads' });
+  }
+  const access = await getRecipientStage(req.user.id, req.body.stageId, true);
+  if (access.error) return res.status(403).json({ message: access.error });
+  cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
+  const timestamp = Math.round(Date.now() / 1000);
+  const folder = `secret-journey/journey-${access.session.journey}/recipient-${req.user.id}/stage-${access.stage._id}`;
+  const publicId = crypto.randomUUID();
+  const signature = cloudinary.utils.api_sign_request({ timestamp, folder, public_id: publicId, type: 'authenticated', allowed_formats: 'jpg,jpeg,png,webp,mp4,mov,webm' }, process.env.CLOUDINARY_API_SECRET);
+  res.json({ timestamp, signature, folder, publicId, cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY, uploadType: 'authenticated' });
+});
+
+app.post('/api/recipient/letters/:stageId/progress', auth('recipient'), async (req, res) => {
+  const { scrollProgress = 0, markedRead = false } = req.body || {};
+  if (!Number.isFinite(Number(scrollProgress)) || Number(scrollProgress) < 0 || Number(scrollProgress) > 100) {
+    return res.status(400).json({ message: 'Invalid reading progress' });
+  }
+  if (process.env.MONGODB_URI) {
+    const access = await getRecipientStage(req.user.id, req.params.stageId);
+    if (access.error) return res.status(403).json({ message: access.error });
+    const { stage, session } = access;
+    const requiredSeconds = stage.letter?.requiredReadingSeconds || 20;
+    const requiredScroll = 90;
+    const previousProgress = await LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id });
+    const now = new Date();
+    const elapsed = previousProgress?.lastProgressAt
+      ? Math.min(15, Math.max(0, Math.floor((now.getTime() - previousProgress.lastProgressAt.getTime()) / 1000)))
+      : 0;
+    const secondsSpent = Number(previousProgress?.secondsSpent || 0) + elapsed;
+    const highestScroll = Math.max(Number(previousProgress?.scrollProgress || 0), Number(scrollProgress));
+    const canMarkRead = Boolean(previousProgress?.markedRead || (markedRead && highestScroll >= requiredScroll && secondsSpent >= requiredSeconds));
+    const progress = await LetterProgress.findOneAndUpdate(
+      { journey: session.journey, stage: stage._id, recipient: req.user.id },
+      { $set: {
+        scrollProgress: highestScroll,
+        secondsSpent,
+        openedAt: previousProgress?.openedAt || now,
+        lastProgressAt: now,
+        markedRead: canMarkRead,
+        markedReadAt: canMarkRead ? previousProgress?.markedReadAt || now : undefined
+      } },
+      { upsert: true, returnDocument: 'after', runValidators: true }
+    );
+    if (canMarkRead && !previousProgress?.markedRead) {
+      const journey = await Journey.findById(session.journey).select('admin');
+      if (journey) await Notification.create({ user: journey.admin, title: 'A letter was marked as read', message: `${req.user.name} finished the letter for stage ${stage.number}.`, stage: stage._id, link: '/admin' });
+    }
+    return res.json(progress);
+  }
+  res.json({ scrollProgress: Math.min(100, Number(scrollProgress)), secondsSpent: 0, markedRead: false });
+});
+
+app.post('/api/recipient/quizzes/:stageId/attempt', auth('recipient'), async (req, res) => {
+  const answers = Array.isArray(req.body?.answers) ? req.body.answers : [];
+  if (process.env.MONGODB_URI) {
+    const access = await getRecipientStage(req.user.id, req.params.stageId, true);
+    if (access.error) return res.status(403).json({ message: access.error });
+    const { stage, session } = access;
+    if (!stage?.quiz?.questions?.length) return res.status(404).json({ message: 'Quiz not found' });
+    const previousCount = await QuizAttempt.countDocuments({ stage: stage._id, recipient: req.user.id });
+    if (previousCount >= Number(stage.quiz.maxAttempts || 3)) return res.status(429).json({ message: 'No quiz attempts remain' });
+    let earnedMarks = 0;
+    let totalMarks = 0;
+    if (answers.some(item => !item || typeof item.questionId !== 'string')) return res.status(400).json({ message: 'Each answer must include a question ID' });
+    const answerMap = new Map(answers.map(item => [item.questionId, item.answer]));
+    const questionIds = new Set(stage.quiz.questions.map(question => String(question._id)));
+    if (answerMap.size !== answers.length || answers.some(item => !questionIds.has(String(item.questionId)))) {
+      return res.status(400).json({ message: 'Quiz answers include duplicate or unknown question IDs' });
+    }
+    let needsReview = false;
+    for (const question of stage.quiz.questions) {
+      totalMarks += Number(question.marks || 1);
+      const submitted = answerMap.get(String(question._id));
+      if (question.type === 'short_answer') {
+        needsReview = true;
+      } else {
+        const correct = String(submitted ?? '').trim().toLowerCase() === String(question.answer).trim().toLowerCase();
+        if (correct) earnedMarks += Number(question.marks || 1);
+      }
+    }
+    const passed = !needsReview && earnedMarks >= Number(stage.quiz.passingMarks || totalMarks);
+    const attempt = await QuizAttempt.create({
+      journey: session.journey, stage: stage._id, recipient: req.user.id, answers,
+      earnedMarks, totalMarks, attemptNumber: previousCount + 1, passed,
+      reviewStatus: needsReview ? 'pending' : 'not_required'
+    });
+    const journey = await Journey.findById(session.journey).select('admin');
+    if (journey) await Notification.create({ user: journey.admin, title: 'A quiz was submitted', message: needsReview ? 'A short-answer quiz needs manual review.' : `A quiz was graded: ${earnedMarks}/${totalMarks}.`, stage: stage._id, link: '/admin' });
+    return res.json({ attemptId: attempt._id, earnedMarks, totalMarks, passed, needsReview, attemptNumber: attempt.attemptNumber });
+  }
+  const totalMarks = 3;
+  const earnedMarks = Math.min(totalMarks, answers.length);
+  res.json({ earnedMarks, totalMarks, passed: earnedMarks >= 2, attemptNumber: 1 });
+});
+
+app.post('/api/recipient/participants', auth('recipient'), async (req, res) => {
+  const { journeyId, stageId, name, nickname, personalMessage, consentConfirmed, mediaAssets = [] } = req.body || {};
+  if (!name?.trim() || consentConfirmed !== true) {
+    return res.status(400).json({ message: 'A participant name and explicit consent are required' });
+  }
+  if (!Array.isArray(mediaAssets)) return res.status(400).json({ message: 'Participant media must be a list of uploaded asset IDs' });
+  if (mediaAssets.length === 0) return res.status(400).json({ message: 'Add at least one photo or video for this participant' });
+  if (!process.env.MONGODB_URI) {
+    return res.status(201).json({ id: crypto.randomUUID(), name: name.trim(), nickname, personalMessage, consentConfirmed: true, status: 'pending' });
+  }
+  const access = await getRecipientStage(req.user.id, stageId, true);
+  if (access.error || String(access.session.journey) !== String(journeyId)) return res.status(403).json({ message: access.error || 'Journey does not match the recipient invitation' });
+  if (mediaAssets.length) {
+    const assets = await MediaAsset.find({ _id: { $in: mediaAssets }, journey: journeyId, stage: stageId, owner: req.user.id }).select('_id');
+    if (assets.length !== mediaAssets.length) return res.status(400).json({ message: 'Participant media must be uploaded to this stage by this recipient' });
+  }
+  const normalizedName = name.trim().replace(/\s+/g, ' ').toLowerCase();
+  const duplicate = await FamilyParticipant.findOne({ journey: journeyId, stage: stageId, normalizedName });
+  if (duplicate && duplicate.status !== 'rejected') return res.status(409).json({ message: 'This participant is already registered for this stage' });
+  if (duplicate) {
+    duplicate.history.push({ status: duplicate.status, mediaAssets: duplicate.mediaAssets, at: new Date() });
+    duplicate.status = 'pending';
+    duplicate.mediaAssets = mediaAssets;
+    duplicate.nickname = nickname;
+    duplicate.personalMessage = personalMessage;
+    await duplicate.save();
+    return res.json(duplicate);
+  }
+  try {
+    const participant = await FamilyParticipant.create({ journey: journeyId, stage: stageId, name: name.trim(), normalizedName, nickname, personalMessage, consentConfirmed: true, mediaAssets, history: [{ status: 'pending', mediaAssets }] });
+    res.status(201).json(participant);
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: 'This participant is already registered for this stage' });
+    throw error;
+  }
+});
+
+app.post('/api/recipient/media/confirm', auth('recipient'), async (req, res) => {
+  const { journeyId, stageId, publicId, secureUrl, resourceType, title, description, tags } = req.body || {};
+  if (!isGeneratedPublicId(publicId) || !secureUrl || !['image', 'video'].includes(resourceType)) {
+    return res.status(400).json({ message: 'Verified asset publicId, secureUrl and resourceType are required' });
+  }
+  if (!process.env.MONGODB_URI) {
+    return res.status(201).json({ publicId, secureUrl, resourceType, approvalStatus: 'pending' });
+  }
+  const access = await getRecipientStage(req.user.id, stageId, true);
+  if (access.error || String(access.session.journey) !== String(journeyId)) return res.status(403).json({ message: access.error || 'Journey does not match the recipient invitation' });
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ message: 'Cloudinary credentials are required to confirm uploads' });
+  }
+  cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
+  const expectedFolder = `secret-journey/journey-${access.session.journey}/recipient-${req.user.id}/stage-${access.stage._id}`;
+  const cloudAsset = await findVerifiedCloudinaryAsset(publicId, resourceType, expectedFolder);
+  if (!cloudAsset) {
+    return res.status(403).json({ message: 'Asset does not belong to this recipient session or media type' });
+  }
+  if (Number(cloudAsset.bytes) > 100 * 1024 * 1024) return res.status(413).json({ message: 'Media must be 100 MB or smaller' });
+  const asset = await MediaAsset.create({
+    journey: journeyId, stage: stageId, owner: req.user.id, cloudinaryPublicId: cloudAsset.public_id,
+    format: cloudAsset.format, resourceType, durationSeconds: resourceType === 'video' ? Number(cloudAsset.duration) || undefined : undefined,
+    title, description, tags: Array.isArray(tags) ? tags : []
+  });
+  res.status(201).json(mediaForResponse(asset));
+});
+
+app.get('/api/recipient/gallery', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) {
+    return res.json({ media: [{ id: 'demo-memory', title: 'A memory waiting to be seen', resourceType: 'image', approvalStatus: 'approved', secureUrl: '' }] });
+  }
+  const session = await getRecipientJourneySession(req.user.id);
+  if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
+  const journey = await Journey.findById(session.journey).select('admin');
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const [media, film, totalStages, completedStages] = await Promise.all([
+    MediaAsset.find({
+      journey: session.journey,
+      approvalStatus: 'approved',
+      $or: [
+        { owner: req.user.id, purpose: 'memory' },
+        { owner: journey.admin, purpose: 'letter' }
+      ]
+    }).sort({ createdAt: -1 }).populate('stage', 'number title'),
+    FinalFilm.findOne({ journey: session.journey }).select('publishedAt renderedAsset.mediaAsset'),
+    Stage.countDocuments({ journey: session.journey }),
+    Stage.countDocuments({ journey: session.journey, status: 'completed' })
+  ]);
+  if (totalStages && completedStages === totalStages && film?.publishedAt && film.renderedAsset?.mediaAsset) {
+    const finalVideo = await MediaAsset.findOne({
+      _id: film.renderedAsset.mediaAsset,
+      journey: session.journey,
+      owner: journey.admin,
+      purpose: 'final-film',
+      resourceType: 'video',
+      approvalStatus: 'approved'
+    });
+    if (finalVideo) media.push(finalVideo);
+  }
+  res.json({ media: media.map(mediaForResponse) });
+});
+
+app.get('/api/recipient/media/:mediaId/download', auth('recipient'), async (req, res) => {
+  if (!/^[a-f\d]{24}$/i.test(req.params.mediaId)) return res.status(400).json({ message: 'Media ID is invalid' });
+  const session = await getRecipientJourneySession(req.user.id);
+  if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
+  const journey = await Journey.findById(session.journey).select('admin');
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const asset = await MediaAsset.findOne({
+    _id: req.params.mediaId,
+    journey: session.journey,
+    approvalStatus: 'approved',
+    downloadAllowed: true,
+    $or: [
+      { owner: req.user.id, purpose: 'memory' },
+      { owner: journey.admin, purpose: 'letter' }
+    ]
+  });
+  if (!asset) return res.status(403).json({ message: 'This approved memory is not available for download' });
+  res.redirect(302, getAttachmentDeliveryUrl(asset));
+});
+
+app.get('/api/recipient/submissions', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ submissions: [] });
+  const session = await getRecipientJourneySession(req.user.id);
+  if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
+  const submissions = await Submission.find({ journey: session.journey, recipient: req.user.id }).sort({ createdAt: -1 }).populate('stage', 'number title');
+  res.json({ submissions });
+});
+
+app.get('/api/admin/submissions', auth('admin'), async (_req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ submissions: [] });
+  const journeys = await Journey.find({ admin: _req.user.id }).select('_id');
+  const submissions = await Submission.find({ journey: { $in: journeys.map(journey => journey._id) } }).sort({ updatedAt: -1 }).populate('stage', 'number title').populate('recipient', 'name email');
+  const mediaIds = [...new Set(submissions.flatMap(submission => submission.media))];
+  const mediaAssets = await MediaAsset.find({ _id: { $in: mediaIds }, journey: { $in: journeys.map(journey => journey._id) } }).select('title description resourceType secureUrl cloudinaryPublicId approvalStatus stage');
+  const mediaById = new Map(mediaAssets.map(asset => [String(asset._id), asset]));
+  const result = submissions.map(submission => ({ ...submission.toObject(), media: submission.media.map(id => mediaById.get(String(id))).filter(Boolean).map(mediaForResponse) }));
+  res.json({ submissions: result });
+});
+
+app.get('/api/admin/participants', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ participants: [] });
+  const journeys = await Journey.find({ admin: req.user.id }).select('_id');
+  const participants = await FamilyParticipant.find({ journey: { $in: journeys.map(journey => journey._id) } }).sort({ createdAt: -1 }).populate('stage', 'number title').populate('journey', 'title').populate('mediaAssets', 'title resourceType secureUrl cloudinaryPublicId approvalStatus');
+  res.json({ participants: participants.map(participant => {
+    const result = participant.toObject();
+    result.mediaAssets = (result.mediaAssets || []).map(mediaForResponse);
+    return result;
+  }) });
+});
+
+app.get('/api/admin/recipients', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ recipients: [] });
+  const journeys = await Journey.find({ admin: req.user.id }).select('_id title status').lean();
+  const journeyById = new Map(journeys.map(journey => [String(journey._id), journey]));
+  const sessions = await JourneySession.find({
+    journey: { $in: journeys.map(journey => journey._id) },
+    verifiedAt: { $exists: true },
+    recipient: { $exists: true }
+  }).sort({ verifiedAt: -1 }).select('journey recipient verifiedEmail verifiedAt device scanStatus').lean();
+  const latestSessionByRecipient = new Map();
+  for (const session of sessions) {
+    const key = String(session.recipient);
+    if (!latestSessionByRecipient.has(key)) latestSessionByRecipient.set(key, session);
+  }
+  const recipients = await User.find({ _id: { $in: [...latestSessionByRecipient.keys()] }, role: 'recipient' }).select('name email isActive createdAt').lean();
+  res.json({
+    recipients: recipients.map(user => {
+      const session = latestSessionByRecipient.get(String(user._id));
+      return { ...user, journey: journeyById.get(String(session.journey)), verifiedAt: session.verifiedAt };
+    })
+  });
+});
+
+app.get('/api/admin/media', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ media: [] });
+  const journeys = await Journey.find({ admin: req.user.id }).select('_id').lean();
+  const media = await MediaAsset.find({ journey: { $in: journeys.map(journey => journey._id) } })
+    .sort({ createdAt: -1 }).limit(200).populate('stage', 'number title');
+  res.json({ media: media.map(mediaForResponse) });
+});
+
+app.get('/api/admin/media/:mediaId/download', auth('admin'), async (req, res) => {
+  if (!/^[a-f\d]{24}$/i.test(req.params.mediaId)) return res.status(400).json({ message: 'Media ID is invalid' });
+  const asset = await MediaAsset.findOne({ _id: req.params.mediaId, approvalStatus: 'approved' });
+  if (!asset || !await Journey.exists({ _id: asset.journey, admin: req.user.id })) {
+    return res.status(404).json({ message: 'Approved media asset not found' });
+  }
+  res.redirect(302, getAttachmentDeliveryUrl(asset));
+});
+
+app.patch('/api/admin/media/:mediaId/download', auth('admin'), async (req, res) => {
+  if (typeof req.body?.allowed !== 'boolean') return res.status(400).json({ message: 'Download permission must be true or false' });
+  if (!/^[a-f\d]{24}$/i.test(req.params.mediaId)) return res.status(400).json({ message: 'Media ID is invalid' });
+  const asset = await MediaAsset.findById(req.params.mediaId);
+  if (!asset) return res.status(404).json({ message: 'Media asset not found' });
+  const journey = await Journey.findOne({ _id: asset.journey, admin: req.user.id }).select('_id');
+  if (!journey) return res.status(404).json({ message: 'Media asset not found' });
+  asset.downloadAllowed = req.body.allowed;
+  await asset.save();
+  res.json(mediaForResponse(asset));
+});
+
+app.post('/api/admin/participants/:participantId/review', auth('admin'), async (req, res) => {
+  const { status, reason } = req.body || {};
+  if (!['approved', 'rejected'].includes(status)) return res.status(400).json({ message: 'Review status is invalid' });
+  if (status === 'rejected' && !reason?.trim()) return res.status(400).json({ message: 'A reason is required when rejecting a participant entry' });
+  if (!process.env.MONGODB_URI) return res.json({ id: req.params.participantId, status, reason });
+  const participant = await FamilyParticipant.findById(req.params.participantId);
+  if (!participant) return res.status(404).json({ message: 'Participant entry not found' });
+  const journey = await Journey.findOne({ _id: participant.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to review this participant' });
+  participant.history.push({ status, reason, reviewer: req.user.id, mediaAssets: participant.mediaAssets, at: new Date() });
+  participant.status = status;
+  await participant.save();
+  await MediaAsset.updateMany({ _id: { $in: participant.mediaAssets }, journey: journey._id }, { $set: { approvalStatus: status } });
+  const recipientSession = await JourneySession.findOne({ journey: journey._id, verifiedAt: { $exists: true } }).select('recipient');
+  if (recipientSession?.recipient) await Notification.create({
+    user: recipientSession.recipient,
+    title: status === 'approved' ? 'A family memory was approved' : 'A family memory needs another try',
+    message: status === 'approved' ? `${participant.name}'s memory was added to the journey.` : reason.trim(),
+    stage: participant.stage,
+    link: '/recipient'
+  });
+  res.json(participant);
+});
+
+app.get('/api/admin/quiz-attempts', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ attempts: [] });
+  const journeys = await Journey.find({ admin: req.user.id }).select('_id');
+  const attempts = await QuizAttempt.find({ journey: { $in: journeys.map(journey => journey._id) }, reviewStatus: 'pending' })
+    .sort({ createdAt: -1 }).populate('stage', 'number title').populate('recipient', 'name email');
+  res.json({ attempts });
+});
+
+app.post('/api/admin/quiz-attempts/:attemptId/review', auth('admin'), async (req, res) => {
+  const { status, reason } = req.body || {};
+  if (!['approved', 'rejected'].includes(status)) return res.status(400).json({ message: 'Review status is invalid' });
+  if (status === 'rejected' && !reason?.trim()) return res.status(400).json({ message: 'A reason is required when rejecting a quiz answer' });
+  if (!process.env.MONGODB_URI) return res.json({ id: req.params.attemptId, status });
+  const attempt = await QuizAttempt.findById(req.params.attemptId);
+  if (!attempt) return res.status(404).json({ message: 'Quiz attempt not found' });
+  const journey = await Journey.findOne({ _id: attempt.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to review this quiz' });
+  attempt.reviewStatus = status;
+  attempt.reviewReason = reason;
+  attempt.reviewedBy = req.user.id;
+  attempt.reviewedAt = new Date();
+  attempt.passed = status === 'approved';
+  await attempt.save();
+  await Notification.create({ user: attempt.recipient, title: status === 'approved' ? 'Quiz answer approved' : 'Quiz answer needs another try', message: reason || 'Your short-answer quiz has been reviewed.', stage: attempt.stage, link: '/recipient' });
+  res.json({ id: attempt._id, status, passed: attempt.passed, reviewReason: attempt.reviewReason });
+});
+
+app.post('/api/admin/final-film', auth('admin'), async (req, res) => {
+  const { journeyId, title = 'OUR BEAUTIFUL SECRET JOURNEY', openingMessage, endingMessage, timeline = [] } = req.body || {};
+  if (!journeyId) return res.status(400).json({ message: 'Journey is required' });
+  if (!Array.isArray(timeline) || !timeline.length || timeline.length > 100) return res.status(400).json({ message: 'Timeline must contain between 1 and 100 clips' });
+  if (!process.env.MONGODB_URI) {
+    return res.status(201).json({ title, openingMessage, endingMessage, timeline, exportStatus: 'manifest_ready' });
+  }
+  const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  if (timeline.some(item => !item || !mongoose.isValidObjectId(item.mediaAsset))) {
+    return res.status(400).json({ message: 'Every timeline clip must reference a valid media asset' });
+  }
+  const mediaIds = timeline.map(item => item.mediaAsset).filter(Boolean);
+  if (new Set(mediaIds.map(String)).size !== mediaIds.length) return res.status(400).json({ message: 'A media clip can appear only once in the film timeline' });
+  if (mediaIds.length !== timeline.length) return res.status(400).json({ message: 'Every timeline clip must reference approved media' });
+  const approvedMedia = await MediaAsset.find({ _id: { $in: mediaIds }, journey: journey._id, approvalStatus: 'approved', purpose: { $ne: 'final-film' } }).select('_id');
+  if (approvedMedia.length !== mediaIds.length) return res.status(400).json({ message: 'Only approved media from this journey can be added to the film' });
+  const normalizedTimeline = timeline.map((item, order) => ({
+    mediaAsset: item.mediaAsset,
+    title: typeof item.title === 'string' ? item.title.trim().slice(0, 120) : `Memory ${order + 1}`,
+    caption: typeof item.caption === 'string' ? item.caption.trim().slice(0, 500) : '',
+    stageNumber: Number.isFinite(Number(item.stageNumber)) ? Number(item.stageNumber) : 0,
+    transition: item.transition === 'cut' ? 'cut' : 'fade',
+    durationSeconds: Number.isFinite(Number(item.durationSeconds)) ? Math.max(1, Math.min(120, Number(item.durationSeconds))) : 6,
+    order
+  }));
+  const film = await FinalFilm.findOneAndUpdate(
+    { journey: journey._id },
+    {
+      $set: {
+        title: typeof title === 'string' ? title.trim().slice(0, 120) : 'OUR BEAUTIFUL SECRET JOURNEY',
+        openingMessage: typeof openingMessage === 'string' ? openingMessage.trim().slice(0, 500) : 'Every journey begins with a single moment...',
+        endingMessage: typeof endingMessage === 'string' ? endingMessage.trim().slice(0, 1000) : 'Distance could never stop me from making every moment special. These memories will always belong to us.',
+        timeline: normalizedTimeline,
+        exportStatus: 'manifest_ready'
+      },
+      $unset: { publishedAt: 1, renderedAsset: 1 }
+    },
+    { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true, runValidators: true }
+  );
+  res.status(201).json(film);
+});
+
+app.post('/api/admin/final-film/:journeyId/publish', auth('admin'), async (req, res) => {
+  if (!mongoose.isValidObjectId(req.body?.mediaAssetId)) return res.status(400).json({ message: 'Rendered video asset ID is invalid' });
+  const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const film = await FinalFilm.findOne({ journey: journey._id });
+  if (!film?.timeline?.length) return res.status(409).json({ message: 'Save a non-empty timeline before publishing the reveal' });
+  const [totalStages, completedStages] = await Promise.all([
+    Stage.countDocuments({ journey: journey._id }),
+    Stage.countDocuments({ journey: journey._id, status: 'completed' })
+  ]);
+  if (!totalStages || completedStages !== totalStages) return res.status(409).json({ message: 'Complete every journey stage before publishing the final reveal' });
+  const renderedMedia = await MediaAsset.findOne({
+    _id: req.body?.mediaAssetId,
+    journey: journey._id,
+    owner: req.user.id,
+    purpose: 'final-film',
+    resourceType: 'video',
+    approvalStatus: 'approved'
+  });
+  if (!renderedMedia?.durationSeconds) return res.status(400).json({ message: 'Upload a verified rendered video before publishing the reveal' });
+  film.renderedAsset = { mediaAsset: renderedMedia._id, cloudinaryPublicId: renderedMedia.cloudinaryPublicId };
+  film.exportStatus = 'completed';
+  film.publishedAt = new Date();
+  await film.save();
+  const recipientSession = await JourneySession.findOne({ journey: journey._id, verifiedAt: { $exists: true } }).select('recipient');
+  if (recipientSession?.recipient) {
+    await Notification.create({
+      user: recipientSession.recipient,
+      title: 'Your final reveal is ready',
+      message: 'The creator has published your private final memory film.',
+      link: '/recipient/final-reveal'
+    });
+  }
+  const safeFilm = film.toObject();
+  delete safeFilm.renderedAsset.cloudinaryPublicId;
+  res.json({ film: safeFilm, renderedMedia: mediaForResponse(renderedMedia) });
+});
+
+app.get('/api/admin/final-film/:journeyId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ film: null, approvedMedia: [] });
+  const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const [film, mediaDocs] = await Promise.all([
+    FinalFilm.findOne({ journey: journey._id }),
+    MediaAsset.find({ journey: journey._id, approvalStatus: 'approved', purpose: { $ne: 'final-film' } }).sort({ createdAt: 1 }).select('title description resourceType secureUrl cloudinaryPublicId stage purpose durationSeconds createdAt').populate('stage', 'number title')
+  ]);
+  const approvedMedia = mediaDocs.map(mediaForResponse);
+  const renderedMedia = film?.renderedAsset?.mediaAsset
+    ? await MediaAsset.findOne({ _id: film.renderedAsset.mediaAsset, journey: journey._id, purpose: 'final-film', resourceType: 'video', approvalStatus: 'approved' })
+    : null;
+  const safeFilm = film?.toObject() || null;
+  if (safeFilm?.renderedAsset) delete safeFilm.renderedAsset.cloudinaryPublicId;
+  res.json({ film: safeFilm, renderedMedia: renderedMedia ? mediaForResponse(renderedMedia) : null, approvedMedia });
+});
+
+app.get('/api/recipient/final-film', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(404).json({ message: 'The final reveal is not ready yet' });
+  const session = await getRecipientJourneySession(req.user.id);
+  if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
+  const [total, completed, film, journey, giftHunt] = await Promise.all([
+    Stage.countDocuments({ journey: session.journey }),
+    Stage.countDocuments({ journey: session.journey, status: 'completed' }),
+    FinalFilm.findOne({ journey: session.journey }).populate('timeline.mediaAsset'),
+    Journey.findById(session.journey).select('admin'),
+    GiftHunt.findOne({ journey: session.journey }).select('status finalReveal.target')
+  ]);
+  if (!total || completed !== total || !film?.publishedAt || !film.renderedAsset?.mediaAsset || !journey) {
+    return res.status(403).json({ message: 'The final reveal is still locked' });
+  }
+  if (giftHunt?.finalReveal?.target === 'final-film' && giftHunt.status !== 'completed') {
+    return res.status(403).json({ message: 'The final reveal is still locked' });
+  }
+  const renderedMedia = await MediaAsset.findOne({
+    _id: film.renderedAsset.mediaAsset,
+    journey: session.journey,
+    owner: journey.admin,
+    purpose: 'final-film',
+    resourceType: 'video',
+    approvalStatus: 'approved'
+  });
+  if (!renderedMedia) return res.status(404).json({ message: 'The published final video is unavailable' });
+  const safeFilm = film.toObject();
+  safeFilm.renderedAsset = {
+    secureUrl: mediaForResponse(renderedMedia).secureUrl,
+    durationSeconds: renderedMedia.durationSeconds,
+    title: renderedMedia.title
+  };
+  safeFilm.timeline = await Promise.all(safeFilm.timeline.map(async item => {
+    if (!item.mediaAsset) return item;
+    const asset = await MediaAsset.findOne({ _id: item.mediaAsset._id || item.mediaAsset, journey: session.journey, approvalStatus: 'approved' });
+    return { ...item, mediaAsset: asset ? mediaForResponse(asset) : null };
+  }));
+  res.json({ film: safeFilm });
+});
+app.post('/api/admin/submissions/:id/review', auth('admin'), async (req, res) => {
+  const { status, reason } = req.body || {};
+  if (!['approved', 'rejected'].includes(status)) return res.status(400).json({ message: 'Status must be approved or rejected' });
+  if (status === 'rejected' && !reason?.trim()) return res.status(400).json({ message: 'A rejection reason is required' });
+  if (!process.env.MONGODB_URI) return res.json({ id: req.params.id, status, reason });
+  const submission = await Submission.findById(req.params.id);
+  if (!submission) return res.status(404).json({ message: 'Submission not found' });
+  if (!['submitted', 'pending_review'].includes(submission.status)) return res.status(409).json({ message: 'Only a submission awaiting review can be reviewed' });
+  const journey = await Journey.findOne({ _id: submission.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to review this submission' });
+  submission.status = status;
+  submission.history.push({ status, reason, reviewer: req.user.id, at: new Date() });
+  let canUnlockNext = false;
+  if (status === 'approved') {
+    await MediaAsset.updateMany({ _id: { $in: submission.media }, stage: submission.stage }, { $set: { approvalStatus: 'approved' } });
+    const stage = await Stage.findById(submission.stage);
+    if (stage) {
+      const approvedParticipants = await FamilyParticipant.countDocuments({ journey: submission.journey, stage: stage._id, status: 'approved' });
+      canUnlockNext = approvedParticipants >= Number(stage.participantRequirement || 0);
+      if (canUnlockNext) await Stage.updateOne({ _id: stage._id }, { $set: { status: 'completed' } });
+    }
+  } else {
+    await MediaAsset.updateMany({ _id: { $in: submission.media }, stage: submission.stage }, { $set: { approvalStatus: 'rejected' } });
+  }
+  await submission.save();
+  if (status === 'approved' && canUnlockNext) {
+    const stage = await Stage.findById(submission.stage);
+    if (stage) {
+      const unlockedStage = await Stage.findOneAndUpdate({ journey: submission.journey, number: stage.number + 1, status: 'locked' }, { $set: { status: 'active' } }, { returnDocument: 'after' });
+      if (unlockedStage) await Notification.create({
+        user: submission.recipient,
+        title: 'A new chapter is unlocked',
+        message: `${unlockedStage.title} is ready for you.`,
+        stage: unlockedStage._id,
+        link: '/recipient'
+      });
+    }
+  }
+  await Notification.create({
+    user: submission.recipient,
+    title: status === 'approved' ? 'A moment was approved' : 'Your submission needs another try',
+    message: status === 'approved' ? 'Your approved moment is now part of the private gallery.' : reason,
+    stage: submission.stage,
+    link: '/recipient'
+  });
+  res.json(submission);
+});
+
+app.post('/api/admin/stages/reorder', auth('admin'), async (req, res) => {
+  const { journeyId, stageIds } = req.body || {};
+  if (!Array.isArray(stageIds) || !journeyId) return res.status(400).json({ message: 'Journey and ordered stage IDs are required' });
+  const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const currentStages = await Stage.find({ journey: journey._id }).select('_id');
+  const requested = new Set(stageIds.map(String));
+  if (requested.size !== stageIds.length || requested.size !== currentStages.length || currentStages.some(stage => !requested.has(String(stage._id)))) {
+    return res.status(400).json({ message: 'Provide each stage ID exactly once to reorder all chapters' });
+  }
+  await Promise.all(stageIds.map((stageId, index) => Stage.updateOne({ _id: stageId, journey: journey._id }, { $set: { number: index + 1 } })));
+  res.json({ reordered: stageIds.length });
+});
+
+app.post('/api/admin/qr/:id/revoke', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ revoked: true });
+  const invitation = await QRInvitation.findById(req.params.id);
+  if (!invitation) return res.status(404).json({ message: 'Invitation not found' });
+  const journey = await Journey.findOne({ _id: invitation.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to revoke this invitation' });
+  invitation.revokedAt = new Date();
+  await invitation.save();
+  res.json({ revoked: true });
+});
+
+app.get('/api/admin/journeys/:journeyId/export', auth('admin'), async (req, res) => {
+  const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id }).lean();
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const [stages, invitations, submissions, participants, quizzes, letters, media] = await Promise.all([
+    Stage.find({ journey: journey._id }).select('-quiz.questions.answer').sort({ number: 1 }).lean(),
+    QRInvitation.find({ journey: journey._id }).select('-tokenHash -verificationCodeHash').lean(),
+    Submission.find({ journey: journey._id }).populate('stage', 'number title').populate('recipient', 'name email').lean(),
+    FamilyParticipant.find({ journey: journey._id }).populate('stage', 'number title').lean(),
+    QuizAttempt.find({ journey: journey._id }).populate('stage', 'number title').populate('recipient', 'name email').lean(),
+    LetterProgress.find({ journey: journey._id }).populate('stage', 'number title').populate('recipient', 'name email').lean(),
+    MediaAsset.find({ journey: journey._id }).select('-secureUrl -cloudinaryPublicId').lean()
+  ]);
+  res.json({ exportedAt: new Date().toISOString(), journey, stages, invitations, submissions, participants, quizAttempts: quizzes, letterProgress: letters, media });
+});
+
+app.get('/api/notifications', auth(), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ notifications: [
+    { _id: 'n1', title: 'A beautiful moment awaits', message: 'Your next surprise has been prepared.', read: false, createdAt: new Date().toISOString() }
+  ]});
+  const notifications = await Notification.find({ user: req.user.id }).sort({ createdAt: -1 }).limit(50);
+  res.json({ notifications });
+});
+
+app.post('/api/notifications/:id/read', auth(), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ read: true });
+  const notification = await Notification.findOneAndUpdate({ _id: req.params.id, user: req.user.id }, { $set: { read: true } }, { returnDocument: 'after' });
+  if (!notification) return res.status(404).json({ message: 'Notification not found' });
+  res.json(notification);
+});
+
+app.use((err, req, res, next) => {
+  if (req.method === 'POST' && req.path === '/api/auth/forgot-password') {
+    console.error('Password reset request queue unavailable', err.code || 'DATABASE_ERROR');
+    return res.status(503).json({
+      message: 'Password reset request received. Check your email if an account exists and delivery is available.'
+    });
+  }
+  if (err.code === 'PRIVATE_MEDIA_CONFIGURATION') {
+    return res.status(503).json({ message: 'Private media is unavailable. Configure Cloudinary credentials and a valid PRIVATE_MEDIA_URL_TTL_SECONDS value.' });
+  }
+  if (err.code === 'PRIVATE_MEDIA_FORMAT') {
+    return res.status(503).json({ message: 'Private media is unavailable because its format is missing. Reconfirm the asset with Cloudinary.' });
+  }
+  const status = err.status || 500;
+  if (status >= 500) console.error('API error:', err.name || 'Error', err.code || 'no-code');
+  if (res.headersSent) return next(err);
+  return res.status(status).json({ message: status >= 500 ? 'Unexpected server error' : err.message || 'Request failed' });
+});
+
+module.exports = app;

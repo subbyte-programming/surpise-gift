@@ -1,0 +1,792 @@
+require('dotenv').config({ quiet: true });
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const request = require('supertest');
+const cloudinary = require('cloudinary').v2;
+
+function assertExpiringPrivateUrl(value) {
+  const url = new URL(value);
+  assert.equal(url.hostname, 'api.cloudinary.com');
+  assert.ok(url.searchParams.get('signature'));
+  assert.ok(Number(url.searchParams.get('expires_at')) > Math.floor(Date.now() / 1000));
+}
+
+async function withSyntheticCloudinaryAsset(folder, publicId, operation, { format = 'png', bytes = 42 } = {}) {
+  const originalResource = cloudinary.api.resource;
+  const expectedPublicId = `${folder}/${publicId}`;
+  cloudinary.api.resource = async requestedPublicId => {
+    if (requestedPublicId !== expectedPublicId) {
+      const error = new Error('Synthetic resource not found');
+      error.error = { http_code: 404 };
+      throw error;
+    }
+    return {
+      public_id: expectedPublicId,
+      asset_folder: folder,
+      resource_type: 'image',
+      format,
+      secure_url: `https://res.cloudinary.com/test-cloud/image/authenticated/${expectedPublicId}.png`,
+      bytes
+    };
+  };
+  try {
+    return await operation();
+  } finally {
+    cloudinary.api.resource = originalResource;
+  }
+}
+
+test('production journey flow persists private content and approval in Atlas', { skip: !process.env.MONGODB_URI }, async () => {
+  process.env.NODE_ENV = 'production';
+  process.env.CLOUDINARY_CLOUD_NAME = 'test-cloud';
+  process.env.CLOUDINARY_API_KEY = '123456789012345';
+  process.env.CLOUDINARY_API_SECRET = '01234567890123456789012345678901';
+  delete process.env.CLOUDINARY_AUTH_TOKEN_KEY;
+
+  const app = require('../src/app');
+  const { processNextPasswordResetJob } = require('../src/password-reset-queue');
+  const { User, Journey, Stage, QRInvitation, Submission, Notification, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
+  const adminEmail = `integration-admin-${crypto.randomUUID()}@example.invalid`;
+  const recipientEmail = `integration-recipient-${crypto.randomUUID()}@example.invalid`;
+  let adminId;
+  let createdAdminId;
+  let recipientId;
+  let journeyId;
+  let adminNotificationIdsBefore = [];
+  let adminNotificationSnapshotTaken = false;
+  let testSentinelNotificationId;
+  let resetMailJobCountBefore;
+  const previousTrustProxy = app.get('trust proxy');
+  const syntheticResetEmails = [recipientEmail];
+
+  await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 15000 });
+  try {
+    resetMailJobCountBefore = await PasswordResetMailJob.countDocuments();
+    let admin = await User.findOne({ role: 'admin', isActive: true });
+    if (!admin) {
+      admin = await User.create({ name: 'Integration Admin', email: adminEmail, passwordHash: 'test-hash', role: 'admin' });
+      createdAdminId = admin._id;
+    }
+    adminId = admin._id;
+    adminNotificationIdsBefore = await Notification.distinct('_id', { user: adminId });
+    adminNotificationSnapshotTaken = true;
+    const sentinelNotification = await Notification.create({
+      user: adminId, title: `Integration cleanup sentinel ${crypto.randomUUID()}`
+    });
+    testSentinelNotificationId = sentinelNotification._id;
+    adminNotificationIdsBefore.push(testSentinelNotificationId);
+    const adminToken = jwt.sign(
+      { id: String(admin._id), name: admin.name, email: admin.email, role: 'admin' },
+      process.env.JWT_SECRET,
+      { expiresIn: '10m' }
+    );
+    const adminHeaders = { Authorization: `Bearer ${adminToken}` };
+    const origin = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
+
+    let response = await request(app).get('/api/admin/dashboard').set(adminHeaders);
+    assert.equal(response.status, 200);
+    assert.ok(response.body.stats.totalJourneys >= 1);
+    assert.ok(response.body.stats.totalStages >= 0);
+
+    response = await request(app).post('/api/admin/journey').set(adminHeaders)
+      .send({ title: 'Automated Integration Journey', recipientName: 'Test Recipient', recipientEmail });
+    assert.equal(response.status, 201);
+    journeyId = response.body._id;
+
+    const firstStage = await request(app).post('/api/admin/stages').set(adminHeaders)
+      .send({ journeyId, title: 'Integration Chapter', participantRequirement: 4, requiredUploads: 1 });
+    const nextStage = await request(app).post('/api/admin/stages').set(adminHeaders)
+      .send({ journeyId, title: 'Next Integration Chapter' });
+    assert.equal(firstStage.status, 201);
+    assert.equal(nextStage.status, 201);
+    const stageId = firstStage.body._id;
+    assert.equal(firstStage.body.requiredUploads, 1);
+    const duplicatedStage = await request(app).post(`/api/admin/stages/${nextStage.body._id}/duplicate`).set(adminHeaders);
+    assert.equal(duplicatedStage.status, 201);
+    assert.notEqual(duplicatedStage.body._id, nextStage.body._id);
+    assert.equal(duplicatedStage.body.status, 'draft');
+    response = await request(app).patch(`/api/admin/stages/${duplicatedStage.body._id}/status`).set(adminHeaders).send({ status: 'active' });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.status, 'active');
+    response = await request(app).patch(`/api/admin/stages/${duplicatedStage.body._id}/status`).set(adminHeaders).send({ status: 'locked' });
+    assert.equal(response.status, 200);
+    response = await request(app).patch(`/api/admin/stages/${stageId}/status`).set(adminHeaders).send({ status: 'active' });
+    assert.equal(response.status, 200);
+
+    const expectedCoverFolder = `secret-journey/journey-${journeyId}/admin-${adminId}/cover/stage-${stageId}`;
+    const originalResourceLookup = cloudinary.api.resource;
+    for (const storageMode of ['folder-prefixed-public-id', 'separate-asset-folder']) {
+      const signedPublicId = crypto.randomUUID();
+      const cloudPublicId = storageMode === 'folder-prefixed-public-id' ? `${expectedCoverFolder}/${signedPublicId}` : signedPublicId;
+      cloudinary.api.resource = async (publicId, options) => {
+        assert.equal(options.media_metadata, false);
+        if (publicId !== cloudPublicId) {
+          const error = new Error('Resource not found');
+          error.error = { http_code: 404 };
+          throw error;
+        }
+        return {
+          public_id: cloudPublicId,
+          asset_folder: storageMode === 'separate-asset-folder' ? expectedCoverFolder : undefined,
+          resource_type: 'image',
+          format: 'png',
+          secure_url: `https://res.cloudinary.com/test-cloud/image/authenticated/${cloudPublicId}.png`,
+          bytes: 42
+        };
+      };
+      try {
+        const confirmedMedia = await request(app).post('/api/admin/media/confirm').set(adminHeaders).send({
+          journeyId, stageId, purpose: 'cover', publicId: signedPublicId, resourceType: 'image', title: `Folder mode ${storageMode}`
+        });
+        assert.equal(confirmedMedia.status, 201);
+        const storedMedia = await MediaAsset.findById(confirmedMedia.body._id);
+        assert.equal(storedMedia.cloudinaryPublicId, cloudPublicId);
+      } finally {
+        cloudinary.api.resource = originalResourceLookup;
+      }
+    }
+    const expectedInstructionFolder = `secret-journey/journey-${journeyId}/admin-${adminId}/instruction/stage-${stageId}`;
+    const signedVideoId = crypto.randomUUID();
+    const cloudVideoId = `${expectedInstructionFolder}/${signedVideoId}`;
+    cloudinary.api.resource = async (publicId, options) => {
+      assert.equal(options.media_metadata, true);
+      if (publicId !== cloudVideoId) {
+        const error = new Error('Resource not found');
+        error.error = { http_code: 404 };
+        throw error;
+      }
+      return {
+        public_id: cloudVideoId,
+        resource_type: 'video',
+        format: 'mp4',
+        secure_url: `https://res.cloudinary.com/test-cloud/video/authenticated/${cloudVideoId}.mp4`,
+        bytes: 1024,
+        duration: 8
+      };
+    };
+    try {
+      const confirmedVideo = await request(app).post('/api/admin/media/confirm').set(adminHeaders).send({
+        journeyId, stageId, purpose: 'instruction', publicId: signedVideoId, resourceType: 'video', title: 'Synthetic instruction video'
+      });
+      assert.equal(confirmedVideo.status, 201);
+      assert.equal(confirmedVideo.body.durationSeconds, 8);
+    } finally {
+      cloudinary.api.resource = originalResourceLookup;
+    }
+
+    response = await request(app).patch(`/api/admin/stages/${stageId}`).set(adminHeaders).send({
+      letter: { heading: 'Private Test Letter', paragraphs: ['A private integration paragraph.'], requiredReadingSeconds: 1 },
+      quiz: {
+        questions: [{ prompt: 'Choose the correct word', type: 'multiple_choice', options: ['memory', 'other'], answer: 'memory', marks: 1 }],
+        passingMarks: 1,
+        maxAttempts: 2
+      }
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.quiz.questions[0].answer, undefined);
+
+    response = await request(app).patch(`/api/admin/journey/${journeyId}/status`).set(adminHeaders).send({ status: 'active' });
+    assert.equal(response.status, 200);
+    const qr = await request(app).post('/api/admin/qr').set(adminHeaders)
+      .send({ journeyId, verificationCode: 'test-private-code-456' });
+    assert.equal(qr.status, 201);
+    assert.equal(qr.body.svg.includes('test-private-code-456'), false);
+
+    const invitationToken = qr.body.recipientUrl.split('/').pop();
+    response = await request(app).post(`/api/invitations/${invitationToken}/scan`);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.journeyTitle, undefined);
+    response = await request(app).post(`/api/invitations/${invitationToken}/scan`);
+    assert.equal(response.status, 200);
+    const invitationRecord = await QRInvitation.findById(qr.body.invitationId);
+    assert.equal(invitationRecord.scans.length, 1);
+    assert.equal(await JourneySession.countDocuments({ qrInvitation: invitationRecord._id, verifiedAt: { $exists: false } }), 1);
+    const verified = await request(app).post(`/api/invitations/${invitationToken}/verify`)
+      .send({ email: recipientEmail, invitationCode: 'test-private-code-456', password: 'TestRecipientPassword123!' });
+    assert.equal(verified.status, 200);
+    assert.equal(verified.body.token, undefined);
+    assert.equal(verified.body.stages, undefined);
+    assert.equal(verified.body.journey, undefined);
+    assert.ok(verified.headers['set-cookie'][0].includes('HttpOnly'));
+    recipientId = verified.body.user.id;
+    const recipientHeaders = { Cookie: verified.headers['set-cookie'], Origin: origin };
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    await User.updateOne({ _id: recipientId }, { $set: {
+      passwordResetTokenHash: crypto.createHash('sha256').update(resetToken).digest('hex'),
+      passwordResetExpiresAt: new Date(Date.now() + 30 * 60 * 1000)
+    } });
+    const resetPassword = await request(app).post('/api/auth/reset-password').send({
+      token: resetToken, password: 'IntegrationResetPassword123!'
+    });
+    assert.equal(resetPassword.status, 200);
+    const replayedReset = await request(app).post('/api/auth/reset-password').send({
+      token: resetToken, password: 'IntegrationResetPassword123!'
+    });
+    assert.equal(replayedReset.status, 400);
+    const expiredToken = crypto.randomBytes(32).toString('hex');
+    await User.updateOne({ _id: recipientId }, { $set: {
+      passwordResetTokenHash: crypto.createHash('sha256').update(expiredToken).digest('hex'),
+      passwordResetExpiresAt: new Date(Date.now() - 1000)
+    } });
+    const expiredReset = await request(app).post('/api/auth/reset-password').send({
+      token: expiredToken, password: 'AnotherResetPassword123!'
+    });
+    assert.equal(expiredReset.status, 400);
+    const expiredRecipientSession = await request(app).get('/api/recipient/journey').set(recipientHeaders);
+    assert.equal(expiredRecipientSession.status, 401);
+    const recipientLogin = await request(app).post('/api/auth/login').send({
+      email: recipientEmail, password: 'IntegrationResetPassword123!'
+    });
+    assert.equal(recipientLogin.status, 200);
+    recipientHeaders.Cookie = recipientLogin.headers['set-cookie'];
+    const smtpKeys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM', 'CLIENT_ORIGIN'];
+    const previousSmtpEnv = Object.fromEntries(smtpKeys.map(key => [key, process.env[key]]));
+    try {
+      app.set('trust proxy', 'loopback');
+      process.env.SMTP_HOST = '127.0.0.1';
+      process.env.SMTP_PORT = '1';
+      process.env.SMTP_SECURE = 'false';
+      process.env.SMTP_FROM = 'no-reply@example.invalid';
+      process.env.CLIENT_ORIGIN = 'https://journey.example.invalid';
+      delete process.env.SMTP_USER;
+      delete process.env.SMTP_PASSWORD;
+      const unknownResetEmail = `unknown-${crypto.randomUUID()}@example.invalid`;
+      const rateLimitEmail = `rate-limit-${crypto.randomUUID()}@example.invalid`;
+      syntheticResetEmails.push(unknownResetEmail, rateLimitEmail);
+      const measureResetRequest = async (email, ip) => {
+        const startedAt = Date.now();
+        const result = await request(app).post('/api/auth/forgot-password')
+          .set('X-Forwarded-For', ip).send({ email });
+        return { result, elapsed: Date.now() - startedAt };
+      };
+      const unknownSamples = [];
+      const registeredSamples = [];
+      for (let index = 0; index < 2; index += 1) {
+        unknownSamples.push(await measureResetRequest(unknownResetEmail, '198.51.100.10'));
+        registeredSamples.push(await measureResetRequest(recipientEmail, '198.51.100.11'));
+      }
+      for (const sample of [...unknownSamples, ...registeredSamples]) {
+        assert.equal(sample.result.status, 202);
+        assert.ok(sample.elapsed >= 700);
+        assert.equal(sample.result.body.message, unknownSamples[0].result.body.message);
+      }
+      const summarizeTimings = samples => {
+        const elapsed = samples.map(sample => sample.elapsed).sort((left, right) => left - right);
+        return { min: elapsed[0], median: Math.round((elapsed[0] + elapsed[1]) / 2), max: elapsed[1] };
+      };
+      const unknownQueueJob = await PasswordResetMailJob.findOne({ email: unknownResetEmail }).select('+email');
+      const registeredQueueJob = await PasswordResetMailJob.findOne({ email: recipientEmail }).select('+email');
+      assert.ok(unknownQueueJob);
+      assert.ok(registeredQueueJob);
+      assert.equal(await PasswordResetMailJob.countDocuments({ email: unknownResetEmail }), 1);
+      assert.equal(await PasswordResetMailJob.countDocuments({ email: recipientEmail }), 1);
+
+      const invalidResetEmail = await request(app).post('/api/auth/forgot-password')
+        .set('X-Forwarded-For', '198.51.100.12').send({ email: 'not-an-email' });
+      assert.equal(invalidResetEmail.status, 400);
+
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const limitedRequest = await measureResetRequest(rateLimitEmail, '198.51.100.13');
+        assert.equal(limitedRequest.result.status, 202);
+      }
+      const rateLimitedRequest = await measureResetRequest(rateLimitEmail, '198.51.100.13');
+      assert.equal(rateLimitedRequest.result.status, 429);
+
+      const originalQueueUpsert = PasswordResetMailJob.findOneAndUpdate;
+      try {
+        PasswordResetMailJob.findOneAndUpdate = async () => {
+          const error = new Error('Synthetic queue write failure');
+          error.code = 'INTEGRATION_QUEUE_FAILURE';
+          throw error;
+        };
+        const queueFailure = await measureResetRequest(`queue-failure-${crypto.randomUUID()}@example.invalid`, '198.51.100.14');
+        assert.equal(queueFailure.result.status, 503);
+        assert.equal(queueFailure.result.body.message, unknownSamples[0].result.body.message);
+      } finally {
+        PasswordResetMailJob.findOneAndUpdate = originalQueueUpsert;
+      }
+
+      const workerTestNow = new Date(Date.now() + 60 * 60 * 1000);
+      await PasswordResetMailJob.updateMany({ _id: { $in: [unknownQueueJob._id, registeredQueueJob._id] } }, {
+        $set: { status: 'queued', attempts: 0, requestedAt: new Date(0), nextAttemptAt: workerTestNow },
+        $unset: { processingStartedAt: 1, processedAt: 1, lastErrorCode: 1, expiresAt: 1 }
+      });
+      assert.equal(await processNextPasswordResetJob({ jobId: unknownQueueJob._id, now: workerTestNow }), true);
+      const suppressedUnknown = await PasswordResetMailJob.findOne({ email: unknownResetEmail });
+      assert.equal(suppressedUnknown.status, 'suppressed');
+      let failedMailAttempts = 0;
+      assert.equal(await processNextPasswordResetJob({
+        now: workerTestNow,
+        jobId: registeredQueueJob._id,
+        sendEmail: async () => {
+          failedMailAttempts += 1;
+          const error = new Error('Synthetic mail transport outage');
+          error.code = 'ECONNECTION';
+          throw error;
+        }
+      }), true);
+      assert.equal(failedMailAttempts, 1);
+      const registeredMailJob = await PasswordResetMailJob.findOne({ email: recipientEmail });
+      assert.equal(registeredMailJob.status, 'queued');
+      assert.equal(registeredMailJob.lastErrorCode, 'ECONNECTION');
+      const undeliveredToken = await User.findById(recipientId).select('+passwordResetTokenHash +passwordResetExpiresAt');
+      assert.equal(undeliveredToken.passwordResetTokenHash, undefined);
+      assert.equal(undeliveredToken.passwordResetExpiresAt, undefined);
+
+      delete process.env.SMTP_HOST;
+      delete process.env.SMTP_FROM;
+      const rateLimitJob = await PasswordResetMailJob.findOne({ email: rateLimitEmail });
+      await PasswordResetMailJob.updateOne({ _id: rateLimitJob._id }, {
+        $set: { status: 'queued', attempts: 0, requestedAt: new Date(2), nextAttemptAt: workerTestNow },
+        $unset: { processingStartedAt: 1, processedAt: 1, lastErrorCode: 1, expiresAt: 1 }
+      });
+      assert.equal(await processNextPasswordResetJob({ jobId: rateLimitJob._id, now: workerTestNow }), true);
+      const smtpUnavailableJob = await PasswordResetMailJob.findOne({ email: rateLimitEmail });
+      assert.equal(smtpUnavailableJob.status, 'failed');
+      assert.equal(smtpUnavailableJob.lastErrorCode, 'SMTP_NOT_CONFIGURED');
+
+      console.log(`Reset timing (ms) — known ${JSON.stringify(summarizeTimings(registeredSamples))}; unknown ${JSON.stringify(summarizeTimings(unknownSamples))}.`);
+    } finally {
+      app.set('trust proxy', previousTrustProxy);
+      for (const key of smtpKeys) {
+        if (previousSmtpEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = previousSmtpEnv[key];
+      }
+    }
+    const recipientDashboard = await request(app).get('/api/admin/dashboard').set(recipientHeaders);
+    assert.equal(recipientDashboard.status, 403);
+    const recipientUploadSignature = await request(app).post('/api/recipient/upload/signature').set(recipientHeaders)
+      .send({ journeyId, stageId });
+    assert.equal(recipientUploadSignature.status, 200);
+    assert.equal(recipientUploadSignature.body.uploadType, 'authenticated');
+    const adminRecipientListing = await request(app).get('/api/admin/recipients').set(adminHeaders);
+    assert.equal(adminRecipientListing.status, 200);
+    assert.ok(adminRecipientListing.body.recipients.some(user => user._id === recipientId));
+
+    const welcomeMedia = await MediaAsset.create({
+      journey: journeyId, owner: adminId, cloudinaryPublicId: `integration/${crypto.randomUUID()}`,
+      resourceType: 'video', durationSeconds: 10, purpose: 'welcome', secureUrl: 'https://res.cloudinary.com/test-cloud/video/authenticated/welcome.mp4'
+    });
+    await Journey.updateOne({ _id: journeyId }, { $set: { 'settings.welcomeMedia': welcomeMedia._id } });
+    const adminMediaListing = await request(app).get('/api/admin/media').set(adminHeaders);
+    assert.equal(adminMediaListing.status, 200);
+    assert.ok(adminMediaListing.body.media.some(asset => asset._id === String(welcomeMedia._id)));
+    response = await request(app).post('/api/recipient/welcome-progress').set(recipientHeaders).send({ currentTime: 0, duration: 13 });
+    assert.equal(response.status, 400);
+    response = await request(app).post('/api/recipient/welcome-progress').set(recipientHeaders).send({ currentTime: 0, duration: 10 });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.completed, false);
+    await JourneySession.updateOne({ recipient: recipientId, journey: journeyId }, {
+      $set: { welcomeVideoLastUpdateAt: new Date(Date.now() - 10000), welcomeVideoProgressSeconds: 0, welcomeVideoWatchedSeconds: 0 }
+    });
+    response = await request(app).post('/api/recipient/welcome-progress').set(recipientHeaders).send({ currentTime: 9.5, duration: 10 });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.completed, true);
+
+    const recipientJourney = await request(app).get('/api/recipient/journey').set(recipientHeaders);
+    assert.equal(recipientJourney.status, 200);
+    assert.equal(recipientJourney.body.stages.length, 3);
+    assert.equal(recipientJourney.body.stages[0].quiz.questions[0].answer, undefined);
+    response = await request(app).get(`/api/recipient/stages/${nextStage.body._id}`).set(recipientHeaders);
+    assert.equal(response.status, 403);
+
+    response = await request(app).post(`/api/recipient/letters/${stageId}/progress`).set(recipientHeaders)
+      .send({ scrollProgress: 100 });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.secondsSpent, 0);
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    response = await request(app).post(`/api/recipient/letters/${stageId}/progress`).set(recipientHeaders)
+      .send({ scrollProgress: 100, markedRead: true, secondsSpent: 9999 });
+    assert.equal(response.body.markedRead, true);
+    assert.equal(response.body.secondsSpent < 9999, true);
+
+    const quiz = await request(app).get(`/api/recipient/quizzes/${stageId}`).set(recipientHeaders);
+    assert.equal(quiz.status, 200);
+    assert.equal(quiz.body.questions[0].answer, undefined);
+    response = await request(app).post(`/api/recipient/quizzes/${stageId}/attempt`).set(recipientHeaders)
+      .send({ answers: [{ questionId: quiz.body.questions[0].id, answer: 'memory' }] });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.passed, true);
+
+    const media = await MediaAsset.create({
+      journey: journeyId, stage: stageId, owner: recipientId, cloudinaryPublicId: `integration/${crypto.randomUUID()}`,
+      resourceType: 'image', secureUrl: 'https://res.cloudinary.com/test-cloud/image/authenticated/private.jpg',
+      title: 'Integration memory'
+    });
+    response = await request(app).post('/api/recipient/participants').set(recipientHeaders).send({
+      journeyId, stageId, name: 'Test family member', consentConfirmed: true, mediaAssets: [String(media._id)]
+    });
+    assert.equal(response.status, 201);
+    const duplicate = await request(app).post('/api/recipient/participants').set(recipientHeaders).send({
+      journeyId, stageId, name: ' test FAMILY   member ', consentConfirmed: true, mediaAssets: [String(media._id)]
+    });
+    assert.equal(duplicate.status, 409);
+    for (const name of ['Test family member two', 'Test family member three', 'Test family member four']) {
+      const participantResponse = await request(app).post('/api/recipient/participants').set(recipientHeaders).send({
+        journeyId, stageId, name, consentConfirmed: true, mediaAssets: [String(media._id)]
+      });
+      assert.equal(participantResponse.status, 201);
+    }
+
+    const pendingSubmission = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
+      .send({ journeyId, media: [String(media._id)] });
+    assert.equal(pendingSubmission.status, 400);
+    const participantReview = await request(app).get('/api/admin/participants').set(adminHeaders);
+    assert.equal(participantReview.status, 200);
+    assert.equal(participantReview.body.participants.length, 4);
+    const participants = participantReview.body.participants;
+    for (const participant of participants) {
+      assertExpiringPrivateUrl(participant.mediaAssets[0].secureUrl);
+      response = await request(app).post(`/api/admin/participants/${participant._id}/review`).set(adminHeaders)
+        .send({ status: 'approved' });
+      assert.equal(response.status, 200);
+    }
+    const missingRequiredUpload = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
+      .send({ journeyId, media: [] });
+    assert.equal(missingRequiredUpload.status, 400);
+    const submission = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
+      .send({ journeyId, media: [String(media._id)] });
+    assert.equal(submission.status, 201);
+    const duplicateSubmission = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
+      .send({ journeyId, media: [String(media._id)] });
+    assert.equal(duplicateSubmission.status, 409);
+
+    const submissions = await request(app).get('/api/admin/submissions').set(adminHeaders);
+    const listedSubmission = submissions.body.submissions.find(item => item._id === submission.body._id);
+    assert.ok(listedSubmission);
+    assertExpiringPrivateUrl(listedSubmission.media[0].secureUrl);
+    response = await request(app).post(`/api/admin/submissions/${submission.body._id}/review`).set(adminHeaders)
+      .send({ status: 'rejected', reason: 'Please upload a clearer memory.' });
+    assert.equal(response.status, 200);
+    const resubmission = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
+      .send({ journeyId, media: [String(media._id)] });
+    assert.equal(resubmission.status, 201);
+    response = await request(app).post(`/api/admin/submissions/${resubmission.body._id}/review`).set(adminHeaders)
+      .send({ status: 'approved' });
+    assert.equal(response.status, 200);
+    assert.ok(await Notification.exists({ user: adminId, title: 'Invitation scanned' }));
+    assert.ok(await Notification.exists({ user: adminId, title: 'Recipient verified' }));
+    assert.ok(await Notification.exists({ user: adminId, title: 'Welcome video completed' }));
+    assert.ok(await Notification.exists({ user: adminId, title: 'A chapter was submitted' }));
+    assert.ok(await Notification.exists({ _id: testSentinelNotificationId }));
+    const repeatedReview = await request(app).post(`/api/admin/submissions/${resubmission.body._id}/review`).set(adminHeaders)
+      .send({ status: 'approved' });
+    assert.equal(repeatedReview.status, 409);
+    const missingRejectionReason = await request(app).post(`/api/admin/submissions/${resubmission.body._id}/review`).set(adminHeaders)
+      .send({ status: 'rejected', reason: ' ' });
+    assert.equal(missingRejectionReason.status, 400);
+
+    const activatedNextStage = await Stage.findById(nextStage.body._id);
+    assert.equal(activatedNextStage.status, 'active');
+    const gallery = await request(app).get('/api/recipient/gallery').set(recipientHeaders);
+    assert.equal(gallery.status, 200);
+    assertExpiringPrivateUrl(gallery.body.media[0].secureUrl);
+    response = await request(app).get(`/api/recipient/media/${media._id}/download`).set(recipientHeaders);
+    assert.equal(response.status, 403);
+    response = await request(app).patch(`/api/admin/media/${media._id}/download`).set(adminHeaders).send({ allowed: true });
+    assert.equal(response.status, 200);
+    response = await request(app).get(`/api/recipient/media/${media._id}/download`).set(recipientHeaders);
+    assert.equal(response.status, 302);
+    assertExpiringPrivateUrl(response.headers.location);
+
+    response = await request(app).post('/api/admin/final-film').set(adminHeaders).send({
+      journeyId, timeline: [{ mediaAsset: 'invalid-id' }]
+    });
+    assert.equal(response.status, 400);
+    response = await request(app).post('/api/admin/final-film').set(adminHeaders).send({
+      journeyId, timeline: [{ mediaAsset: String(media._id), order: 0, title: 'First memory' }]
+    });
+    assert.equal(response.status, 201);
+    assert.equal(response.body.exportStatus, 'manifest_ready');
+    response = await request(app).post(`/api/admin/final-film/${journeyId}/publish`).set(adminHeaders).send({ mediaAssetId: 'invalid-id' });
+    assert.equal(response.status, 400);
+    response = await request(app).get('/api/recipient/final-film').set(recipientHeaders);
+    assert.equal(response.status, 403);
+    response = await request(app).post(`/api/admin/final-film/${journeyId}/publish`).set(adminHeaders)
+      .send({ mediaAssetId: String(media._id) });
+    assert.equal(response.status, 409);
+
+    const renderedMedia = await MediaAsset.create({
+      journey: journeyId, owner: adminId, cloudinaryPublicId: `integration/${crypto.randomUUID()}`,
+      resourceType: 'video', durationSeconds: 8, purpose: 'final-film', approvalStatus: 'approved',
+      secureUrl: 'https://res.cloudinary.com/test-cloud/video/authenticated/final.mp4', title: 'Synthetic final film'
+    });
+    await Stage.updateMany({ journey: journeyId }, { $set: { status: 'completed' } });
+    response = await request(app).post(`/api/admin/final-film/${journeyId}/publish`).set(adminHeaders)
+      .send({ mediaAssetId: String(renderedMedia._id) });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.film.exportStatus, 'completed');
+    response = await request(app).get('/api/recipient/final-film').set(recipientHeaders);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.film.renderedAsset.title, 'Synthetic final film');
+    assertExpiringPrivateUrl(response.body.film.renderedAsset.secureUrl);
+    const finalRevealJourney = await request(app).get('/api/recipient/journey').set(recipientHeaders);
+    assert.equal(finalRevealJourney.body.journey.finalRevealAvailable, true);
+    assert.ok(await Notification.exists({ user: recipientId, title: 'Your final reveal is ready' }));
+
+    const giftHuntUnauthorized = await request(app).get(`/api/admin/gift-hunt/${journeyId}`);
+    assert.equal(giftHuntUnauthorized.status, 401);
+    const giftHuntWrongRole = await request(app).get(`/api/admin/gift-hunt/${journeyId}`).set(recipientHeaders);
+    assert.equal(giftHuntWrongRole.status, 403);
+    let giftHuntResponse = await request(app).post(`/api/admin/gift-hunt/${journeyId}`).set(adminHeaders).send({});
+    assert.equal(giftHuntResponse.status, 201);
+    let giftEntries = giftHuntResponse.body.hunt.gifts;
+    assert.equal(giftEntries.length, 7);
+
+    const extraGift = await request(app).post(`/api/admin/gift-hunt/${journeyId}/gifts`).set(adminHeaders);
+    assert.equal(extraGift.status, 201);
+    assert.equal(extraGift.body.hunt.gifts.length, 8);
+    const removedExtraGift = await request(app).delete(`/api/admin/gift-hunt/${journeyId}/gifts/${extraGift.body.hunt.gifts[7]._id}`).set(adminHeaders);
+    assert.equal(removedExtraGift.status, 200);
+    assert.equal(removedExtraGift.body.hunt.gifts.filter(gift => gift.active).length, 7);
+
+    const giftOrder = giftEntries.map(gift => String(gift._id));
+    [giftOrder[1], giftOrder[2]] = [giftOrder[2], giftOrder[1]];
+    giftHuntResponse = await request(app).post(`/api/admin/gift-hunt/${journeyId}/reorder`).set(adminHeaders).send({ giftIds: giftOrder });
+    assert.equal(giftHuntResponse.status, 200);
+    giftEntries = giftHuntResponse.body.hunt.gifts;
+    assert.deepEqual(giftEntries.map(gift => gift.number), [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(String(giftEntries[1]._id), giftOrder[1]);
+
+    for (const [index, gift] of giftEntries.entries()) {
+      const note = gift.notes[0];
+      const savedGift = await request(app).patch(`/api/admin/gift-hunt/${journeyId}/gifts/${gift._id}`).set(adminHeaders).send({
+        name: `Synthetic gift ${index + 1}`,
+        privateLocation: `SYNTHETIC_PRIVATE_LOCATION_${index + 1}`,
+        clue: `Synthetic clue ${index + 1}`,
+        hint: `Synthetic hint ${index + 1}`,
+        nextClue: index < giftEntries.length - 1 ? `Synthetic next clue ${index + 1}` : '',
+        photoProofRequired: index === 3,
+        ownerApprovalRequired: index !== 4,
+        unlockMode: index === 1 ? 'manual' : 'automatic',
+        notes: [{
+          _id: String(note._id),
+          heading: `Synthetic chit ${index + 1}`,
+          message: `Synthetic personal message ${index + 1}`,
+          signature: 'Test Owner',
+          revealCondition: index === 1 ? 'on_discovery' : 'on_unlock'
+        }]
+      });
+      assert.equal(savedGift.status, 200);
+    }
+
+    const firstGiftId = String(giftEntries[0]._id);
+    const firstNoteId = String(giftEntries[0].notes[0]._id);
+    const previewSignature = await request(app).post(`/api/admin/gift-hunt/${journeyId}/upload-signature`).set(adminHeaders)
+      .send({ giftId: firstGiftId, purpose: 'gift-preview' });
+    assert.equal(previewSignature.status, 200);
+    const previewFolder = previewSignature.body.folder;
+    const previewConfirmation = await withSyntheticCloudinaryAsset(previewFolder, previewSignature.body.publicId, () =>
+      request(app).post(`/api/admin/gift-hunt/${journeyId}/media/confirm`).set(adminHeaders).send({
+        giftId: firstGiftId, purpose: 'gift-preview', publicId: previewSignature.body.publicId, resourceType: 'image'
+      }));
+    assert.equal(previewConfirmation.status, 201);
+    assertExpiringPrivateUrl(previewConfirmation.body.media.secureUrl);
+
+    const noteSignature = await request(app).post(`/api/admin/gift-hunt/${journeyId}/upload-signature`).set(adminHeaders)
+      .send({ giftId: firstGiftId, noteId: firstNoteId, purpose: 'gift-note' });
+    assert.equal(noteSignature.status, 200);
+    const noteConfirmation = await withSyntheticCloudinaryAsset(noteSignature.body.folder, noteSignature.body.publicId, () =>
+      request(app).post(`/api/admin/gift-hunt/${journeyId}/media/confirm`).set(adminHeaders).send({
+        giftId: firstGiftId, noteId: firstNoteId, purpose: 'gift-note', publicId: noteSignature.body.publicId, resourceType: 'image'
+      }));
+    assert.equal(noteConfirmation.status, 201);
+    assertExpiringPrivateUrl(noteConfirmation.body.media.secureUrl);
+
+    const configuredHunt = await request(app).patch(`/api/admin/gift-hunt/${journeyId}`).set(adminHeaders).send({
+      finalMessage: 'Synthetic treasure hunt complete.',
+      finalReveal: { title: 'Synthetic final surprise', message: 'A final synthetic reveal.', target: 'final-film' },
+      status: 'published'
+    });
+    assert.equal(configuredHunt.status, 200);
+    const pausedHunt = await request(app).patch(`/api/admin/gift-hunt/${journeyId}`).set(adminHeaders).send({ status: 'paused' });
+    assert.equal(pausedHunt.status, 200);
+    const pausedRecipientView = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
+    assert.equal(pausedRecipientView.status, 403);
+    const resumedHunt = await request(app).patch(`/api/admin/gift-hunt/${journeyId}`).set(adminHeaders).send({ status: 'published' });
+    assert.equal(resumedHunt.status, 200);
+    const adminGiftView = await request(app).get(`/api/admin/gift-hunt/${journeyId}`).set(adminHeaders);
+    assert.equal(adminGiftView.status, 200);
+    assert.equal(adminGiftView.body.hunt.gifts[0].privateLocation, 'SYNTHETIC_PRIVATE_LOCATION_1');
+    assertExpiringPrivateUrl(adminGiftView.body.hunt.gifts[0].previewMedia.secureUrl);
+    const recipientPreview = await request(app).get(`/api/admin/gift-hunt/${journeyId}/gifts/${firstGiftId}/preview`).set(adminHeaders);
+    assert.equal(recipientPreview.status, 200);
+    assert.equal(recipientPreview.body.gift.privateLocation, undefined);
+    assert.equal(recipientPreview.body.gift.nextClue, undefined);
+
+    const recipientGiftView = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
+    assert.equal(recipientGiftView.status, 200);
+    assert.equal(recipientGiftView.body.gifts.length, 1);
+    assert.equal(recipientGiftView.body.gifts[0].clue, 'Synthetic clue 1');
+    assert.equal(recipientGiftView.body.gifts[0].privateLocation, undefined);
+    assert.equal(recipientGiftView.body.gifts[0].nextClue, undefined);
+    assertExpiringPrivateUrl(recipientGiftView.body.gifts[0].previewImageUrl);
+    assertExpiringPrivateUrl(recipientGiftView.body.gifts[0].notes[0].handwrittenImageUrl);
+    assert.equal(JSON.stringify(recipientGiftView.body).includes('SYNTHETIC_PRIVATE_LOCATION_'), false);
+
+    const prematureFinalFilm = await request(app).get('/api/recipient/final-film').set(recipientHeaders);
+    assert.equal(prematureFinalFilm.status, 403);
+    const secondGiftId = String(giftEntries[1]._id);
+    const prematureGiftConfirmation = await request(app).post(`/api/recipient/gift-hunt/${secondGiftId}/confirm`)
+      .set(recipientHeaders).send({});
+    assert.equal(prematureGiftConfirmation.status, 403);
+    const prematureManualUnlock = await request(app).post(`/api/admin/gift-hunt/${journeyId}/gifts/${secondGiftId}/unlock`).set(adminHeaders);
+    assert.equal(prematureManualUnlock.status, 409);
+
+    const firstConfirmation = await request(app).post(`/api/recipient/gift-hunt/${firstGiftId}/confirm`).set(recipientHeaders).send({});
+    assert.equal(firstConfirmation.status, 201);
+    assert.equal(firstConfirmation.body.discovery.status, 'pending_review');
+    const duplicateGiftConfirmation = await request(app).post(`/api/recipient/gift-hunt/${firstGiftId}/confirm`).set(recipientHeaders).send({});
+    assert.equal(duplicateGiftConfirmation.status, 409);
+    const firstApproved = await request(app).post(`/api/admin/gift-hunt/${journeyId}/discoveries/${firstConfirmation.body.discovery._id}/review`)
+      .set(adminHeaders).send({ status: 'approved', message: 'Synthetic approval.' });
+    assert.equal(firstApproved.status, 200);
+    const beforeManualUnlock = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
+    assert.equal(beforeManualUnlock.body.gifts.length, 1);
+    assert.equal(beforeManualUnlock.body.gifts[0].nextClue, undefined);
+    assert.equal(beforeManualUnlock.body.waitingForManualUnlock, true);
+    const reorderedAfterDiscovery = await request(app).post(`/api/admin/gift-hunt/${journeyId}/reorder`).set(adminHeaders).send({ giftIds: giftOrder });
+    assert.equal(reorderedAfterDiscovery.status, 409);
+
+    const manualUnlock = await request(app).post(`/api/admin/gift-hunt/${journeyId}/gifts/${secondGiftId}/unlock`).set(adminHeaders);
+    assert.equal(manualUnlock.status, 200);
+    let unlockedGifts = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
+    assert.equal(unlockedGifts.body.gifts.length, 2);
+    assert.equal(unlockedGifts.body.gifts[0].nextClue, 'Synthetic next clue 1');
+    assert.equal(unlockedGifts.body.gifts[1].clue, 'Synthetic clue 2');
+    assert.equal(unlockedGifts.body.gifts[1].notes.length, 0);
+
+    const secondConfirmation = await request(app).post(`/api/recipient/gift-hunt/${secondGiftId}/confirm`).set(recipientHeaders).send({});
+    assert.equal(secondConfirmation.status, 201);
+    const secondRejected = await request(app).post(`/api/admin/gift-hunt/${journeyId}/discoveries/${secondConfirmation.body.discovery._id}/review`)
+      .set(adminHeaders).send({ status: 'rejected', message: 'Synthetic retry requested.' });
+    assert.equal(secondRejected.status, 200);
+    unlockedGifts = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
+    assert.equal(unlockedGifts.body.gifts[1].discovery.status, 'rejected');
+    assert.equal(unlockedGifts.body.gifts[1].notes.length, 0);
+    const secondResubmission = await request(app).post(`/api/recipient/gift-hunt/${secondGiftId}/confirm`).set(recipientHeaders).send({});
+    assert.equal(secondResubmission.status, 201);
+    assert.equal(secondResubmission.body.discovery.status, 'pending_review');
+    const secondApproved = await request(app).post(`/api/admin/gift-hunt/${journeyId}/discoveries/${secondResubmission.body.discovery._id}/review`)
+      .set(adminHeaders).send({ status: 'approved', message: 'Synthetic approval after retry.' });
+    assert.equal(secondApproved.status, 200);
+    unlockedGifts = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
+    assert.equal(unlockedGifts.body.gifts[1].notes[0].message, 'Synthetic personal message 2');
+    assert.equal(unlockedGifts.body.gifts[2].clue, 'Synthetic clue 3');
+
+    const thirdGiftId = String(giftEntries[2]._id);
+    const thirdConfirmation = await request(app).post(`/api/recipient/gift-hunt/${thirdGiftId}/confirm`).set(recipientHeaders).send({});
+    assert.equal(thirdConfirmation.status, 201);
+    const thirdApproved = await request(app).post(`/api/admin/gift-hunt/${journeyId}/discoveries/${thirdConfirmation.body.discovery._id}/review`)
+      .set(adminHeaders).send({ status: 'approved' });
+    assert.equal(thirdApproved.status, 200);
+
+    const fourthGiftId = String(giftEntries[3]._id);
+    const missingGiftProof = await request(app).post(`/api/recipient/gift-hunt/${fourthGiftId}/confirm`).set(recipientHeaders).send({});
+    assert.equal(missingGiftProof.status, 400);
+    const proofSignature = await request(app).post(`/api/recipient/gift-hunt/${fourthGiftId}/upload-signature`).set(recipientHeaders);
+    assert.equal(proofSignature.status, 200);
+    assert.match(proofSignature.body.folder, new RegExp(`recipient-${recipientId}/gift-hunt/gift-${fourthGiftId}/gift-proof`));
+    const oversizedProof = await withSyntheticCloudinaryAsset(proofSignature.body.folder, proofSignature.body.publicId, () =>
+      request(app).post(`/api/recipient/gift-hunt/${fourthGiftId}/media/confirm`).set(recipientHeaders).send({
+        publicId: proofSignature.body.publicId, resourceType: 'image'
+      }), { bytes: 10 * 1024 * 1024 + 1 });
+    assert.equal(oversizedProof.status, 413);
+    const unsupportedProof = await withSyntheticCloudinaryAsset(proofSignature.body.folder, proofSignature.body.publicId, () =>
+      request(app).post(`/api/recipient/gift-hunt/${fourthGiftId}/media/confirm`).set(recipientHeaders).send({
+        publicId: proofSignature.body.publicId, resourceType: 'image'
+      }), { format: 'svg' });
+    assert.equal(unsupportedProof.status, 415);
+    const proofUpload = await withSyntheticCloudinaryAsset(proofSignature.body.folder, proofSignature.body.publicId, () =>
+      request(app).post(`/api/recipient/gift-hunt/${fourthGiftId}/media/confirm`).set(recipientHeaders).send({
+        publicId: proofSignature.body.publicId, resourceType: 'image'
+      }));
+    assert.equal(proofUpload.status, 201);
+    const wrongGiftProof = await MediaAsset.create({
+      journey: journeyId, giftItem: giftEntries[4]._id, owner: recipientId,
+      cloudinaryPublicId: `integration/${crypto.randomUUID()}`, resourceType: 'image',
+      format: 'png', purpose: 'gift-proof', approvalStatus: 'pending'
+    });
+    const rejectedWrongGiftProof = await request(app).post(`/api/recipient/gift-hunt/${fourthGiftId}/confirm`).set(recipientHeaders)
+      .send({ proofMediaId: String(wrongGiftProof._id) });
+    assert.equal(rejectedWrongGiftProof.status, 400);
+    const fourthConfirmation = await request(app).post(`/api/recipient/gift-hunt/${fourthGiftId}/confirm`).set(recipientHeaders)
+      .send({ proofMediaId: String(proofUpload.body.mediaId) });
+    assert.equal(fourthConfirmation.status, 201);
+    const fourthHistory = await request(app).get(`/api/admin/gift-hunt/${journeyId}/history`).set(adminHeaders);
+    const fourthDiscovery = fourthHistory.body.discoveries.find(item => String(item._id) === String(fourthConfirmation.body.discovery._id));
+    assertExpiringPrivateUrl(fourthDiscovery.proofMedia.secureUrl);
+    const fourthApproved = await request(app).post(`/api/admin/gift-hunt/${journeyId}/discoveries/${fourthConfirmation.body.discovery._id}/review`)
+      .set(adminHeaders).send({ status: 'approved' });
+    assert.equal(fourthApproved.status, 200);
+
+    const fifthGiftId = String(giftEntries[4]._id);
+    const fifthConfirmation = await request(app).post(`/api/recipient/gift-hunt/${fifthGiftId}/confirm`).set(recipientHeaders).send({});
+    assert.equal(fifthConfirmation.status, 201);
+    assert.equal(fifthConfirmation.body.discovery.status, 'discovered');
+
+    for (const gift of giftEntries.slice(5)) {
+      const confirmation = await request(app).post(`/api/recipient/gift-hunt/${gift._id}/confirm`).set(recipientHeaders).send({});
+      assert.equal(confirmation.status, 201);
+      assert.equal(confirmation.body.discovery.status, 'pending_review');
+      const approved = await request(app).post(`/api/admin/gift-hunt/${journeyId}/discoveries/${confirmation.body.discovery._id}/review`)
+        .set(adminHeaders).send({ status: 'approved' });
+      assert.equal(approved.status, 200);
+    }
+    const completedGiftHunt = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
+    assert.equal(completedGiftHunt.status, 200);
+    assert.equal(completedGiftHunt.body.completed, true);
+    assert.equal(completedGiftHunt.body.progress.completed, 7);
+    assert.equal(completedGiftHunt.body.hunt.finalReveal.available, true);
+    assert.equal(completedGiftHunt.body.hunt.finalReveal.target, 'final-film');
+    const unlockedFinalFilm = await request(app).get('/api/recipient/final-film').set(recipientHeaders);
+    assert.equal(unlockedFinalFilm.status, 200);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const postCompletionAttempt = await request(app).post(`/api/recipient/gift-hunt/${String(giftEntries[6]._id)}/confirm`)
+        .set(recipientHeaders).send({});
+      assert.equal(postCompletionAttempt.status, 409);
+    }
+    const rateLimitedGiftConfirmation = await request(app).post(`/api/recipient/gift-hunt/${String(giftEntries[6]._id)}/confirm`)
+      .set(recipientHeaders).send({});
+    assert.equal(rateLimitedGiftConfirmation.status, 429);
+
+    const replay = await request(app).post(`/api/invitations/${invitationToken}/scan`);
+    assert.equal(replay.status, 409);
+    console.log('Atlas integration: journey, privacy-safe gift hunt, hidden clues, manual unlock, proof, review/resubmission, final reveal and cleanup passed.');
+  } finally {
+    if (journeyId) {
+      await Promise.all([
+        GiftDiscovery.deleteMany({ journey: journeyId }),
+        GiftHunt.deleteMany({ journey: journeyId }),
+        JourneySession.deleteMany({ journey: journeyId }),
+        LetterProgress.deleteMany({ journey: journeyId }),
+        QuizAttempt.deleteMany({ journey: journeyId }),
+        FamilyParticipant.deleteMany({ journey: journeyId }),
+        MediaAsset.deleteMany({ journey: journeyId }),
+        Submission.deleteMany({ journey: journeyId }),
+        QRInvitation.deleteMany({ journey: journeyId }),
+        Stage.deleteMany({ journey: journeyId }),
+        FinalFilm.deleteMany({ journey: journeyId }),
+        Journey.deleteOne({ _id: journeyId })
+      ]);
+    }
+    const notificationCleanup = [];
+    if (recipientId) notificationCleanup.push(Notification.deleteMany({ user: recipientId }));
+    if (adminId && adminNotificationSnapshotTaken) {
+      notificationCleanup.push(Notification.deleteMany({ user: adminId, _id: { $nin: adminNotificationIdsBefore } }));
+    }
+    if (testSentinelNotificationId) notificationCleanup.push(Notification.deleteOne({ _id: testSentinelNotificationId }));
+    await Promise.all(notificationCleanup);
+    await PasswordResetMailJob.deleteMany({ email: { $in: syntheticResetEmails } });
+    if (resetMailJobCountBefore !== undefined) {
+      assert.equal(await PasswordResetMailJob.countDocuments(), resetMailJobCountBefore);
+    }
+    if (recipientId) await User.deleteOne({ _id: recipientId });
+    if (createdAdminId) await User.deleteOne({ _id: createdAdminId });
+    await mongoose.disconnect().catch(() => {});
+  }
+});
