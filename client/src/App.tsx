@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion'
-import { ArrowRight, Bell, ChevronDown, FileUp, Film, Image, LockKeyhole, Menu, Play, Search, Sparkles, Upload, X } from 'lucide-react'
+import { ArrowRight, Bell, ChevronDown, FileUp, Film, Heart, Image, LockKeyhole, Menu, Play, Search, Sparkles, Sun, Upload, X } from 'lucide-react'
 import './App.css'
 import { AdminGiftHunt, RecipientGiftHunt } from './GiftHunt'
 import { api, apiBaseUrl } from './api'
+import './cinematic-theme.css'
+import Elias from './components/ui/elias-author-hero'
+import type { EliasBook, EliasLetter } from './components/ui/elias-author-hero'
 
 type User = { id: string; name: string; email: string; role: 'admin' | 'recipient' }
 type Stage = { _id: string; number: number; title: string; subtitle?: string; description?: string; status: string; participantRequirement?: number; requiredUploads?: number; letter?: { heading?: string; paragraphs?: string[]; requiredReadingSeconds?: number; imageUrl?: string; imageMediaId?: string }; quiz?: { questions?: any[]; passingMarks?: number; maxAttempts?: number }; instructionVideo?: string; instructionVideoUrl?: string; instructionMediaId?: string; coverMediaId?: string; coverImageUrl?: string; flyerMediaId?: string; flyerUrl?: string; letterProgress?: { markedRead?: boolean }; approvedParticipants?: number; latestAttempt?: { passed?: boolean; earnedMarks?: number; totalMarks?: number; reviewStatus?: string }; latestSubmission?: { status?: string } }
@@ -60,7 +63,7 @@ function uploadToCloudinary(file: File, stageId: string, journeyId: string, onPr
 }
 
 function Brand({ compact = false }: { compact?: boolean }) {
-  return <Link className="brand" to="/"><span className="brand-mark"><Sparkles size={18} /></span>{!compact && <span>The Secret Journey</span>}</Link>
+  return <Link className="brand" to="/"><span className="brand-mark"><img src="/arisha-new-year-logo.jpg" alt="" /></span>{!compact && <span>The Secret Journey</span>}</Link>
 }
 
 function scrollToHash(event: React.MouseEvent<HTMLAnchorElement>, section: string) {
@@ -72,31 +75,96 @@ function scrollToHash(event: React.MouseEvent<HTMLAnchorElement>, section: strin
   })
 }
 
+const ARISHA_BOOKS: EliasBook[] = [
+  {
+    label: 'A New Year wish',
+    title: 'A Year of Wonder',
+    coverLines: ['A Year', 'of Wonder'],
+    topics: ['Joy', 'New beginnings'],
+    art: 'sunrise',
+    colors: { cover: '#f4cdbb', type: '#382c32', spine: '#d98c9a' },
+    chapter: 'A WISH FOR YOU',
+    chapterTitle: 'A year filled with light',
+    text: 'May this New Year bring you calm mornings, joyful surprises, and countless reasons to smile.'
+  },
+  {
+    label: 'For your dreams',
+    title: 'Dreams in Bloom',
+    coverLines: ['Dreams', 'in Bloom'],
+    topics: ['Hope', 'Courage'],
+    art: 'path',
+    colors: { cover: '#e9e1f4', type: '#382c32', spine: '#a88fbf' },
+    chapter: 'FOR WHAT YOU HOPE FOR',
+    chapterTitle: 'Keep reaching for more',
+    text: 'May your dreams bloom with courage, your efforts open new doors, and every beginning bring fresh hope.'
+  },
+  {
+    label: 'Little reminders',
+    title: 'Beautiful Days',
+    coverLines: ['Beautiful', 'Days'],
+    topics: ['Peace', 'Little joys'],
+    art: 'days',
+    colors: { cover: '#f6e8c9', type: '#382c32', spine: '#c9a46a' },
+    chapter: 'THE LITTLE THINGS',
+    chapterTitle: 'Joy in the everyday',
+    text: 'May you always find peace in your heart, warmth in the people around you, and magic in little moments.'
+  },
+  {
+    label: 'Always cheering you on',
+    title: 'Keep Shining',
+    coverLines: ['Keep', 'Shining'],
+    topics: ['Kindness', 'Happiness'],
+    art: 'lamp',
+    colors: { cover: '#f2dce2', type: '#382c32', spine: '#bd7185' },
+    chapter: 'A NOTE FROM ABDUL SUBHAN',
+    chapterTitle: 'You deserve the best',
+    text: 'Arisha, keep shining just as you are. I hope the year ahead brings the happiness and success you deserve.'
+  }
+]
+
+const ARISHA_LETTER: EliasLetter = {
+  eyebrow: 'A little wish, written just for you',
+  greeting: 'Dear Arisha,',
+  stamp: 'Seal this wish',
+  postmark: 'For you',
+  seal: 'AS',
+  sealing: 'With love, Abdul Subhan',
+  messages: [
+    'May this New Year bring you calm mornings, joyful surprises, and countless reasons to smile.',
+    'May your dreams bloom with courage, your efforts open new doors, and every new beginning bring fresh hope.',
+    'May you find peace in your heart, warmth in the people around you, and a little magic in every ordinary day.',
+    'Arisha, keep shining just as you are. I hope the year ahead gives you the happiness and success you truly deserve.'
+  ],
+  counter: 'Wish'
+}
+
 function Landing() {
-  const navigate = useNavigate()
-  return (
-    <main className="landing">
-      <div className="grain" />
-      <section className="landing-hero" id="opening">
-        <nav className="landing-nav"><Brand /><button className="text-button" onClick={() => navigate('/login')}>Creator access <ArrowRight size={16} /></button></nav>
-        <div className="hero-copy-position">
-          <motion.div className="hero-copy" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 1 }}>
-            <span className="eyebrow">A PRIVATE STORY, WRITTEN JUST FOR YOU</span>
-            <h1>Arisha, your story<br /><em>isn't finished yet.</em></h1>
-            <p>One quiet clue. A memory you almost missed. And a final page that has not been opened.</p>
-            <a className="gold-button landing-cta" href="#first-clue" onClick={event => scrollToHash(event, 'first-clue')}>Find the first clue <ArrowRight size={18} /></a>
-          </motion.div>
-        </div>
-        <motion.div className="gift-orbit" initial={{ scale: 0.85, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} transition={{ delay: 0.35, duration: 1 }} aria-hidden="true">
-          <div className="gift-box"><div className="ribbon-v" /><div className="ribbon-h" /><div className="lid" /></div>
-        </motion.div>
-        <a className="scroll-cue" href="#first-clue" onClick={event => scrollToHash(event, 'first-clue')}><span>Scroll to unravel</span><ChevronDown size={16} /></a>
-      </section>
+  return <>
+    <Elias
+      className="arisha-hero"
+      brand={{ name: 'A wish for Arisha', href: '#top', imageSrc: '/arisha-new-year-logo.jpg' }}
+      navLinks={{
+        left: [{ label: 'Home', href: '#top', active: true }],
+        right: [{ label: 'Our journey', href: '#first-clue' }]
+      }}
+      navCta={{ label: 'Creator access', href: '/login' }}
+      navStatus={{ label: 'A New Year wish', detail: 'From Abdul Subhan' }}
+      name={{ first: 'Abdul', last: 'Subhan' }}
+      intro={{
+        roles: ['A New Year wish', 'With love from Abdul Subhan'],
+        headline: ['Happy New Year,', 'Arisha! May your', 'dreams bloom bright.'],
+        description: 'May this year bring peace to your heart, joy to your days, and hope for every dream you cherish.'
+      }}
+      books={ARISHA_BOOKS}
+      bookCard={{ href: '#first-clue', open: 'Read this wish', close: 'Close and show another wish', folio: 'For Arisha' }}
+      letter={ARISHA_LETTER}
+    />
+    <div className="landing-content">
       <motion.section className="landing-clues" id="first-clue" aria-labelledby="clues-title" initial={{ opacity: 0, y: 24 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, amount: 0.2 }}>
         <div className="landing-section-inner">
-          <span className="eyebrow">THREE CLUES · NO SPOILERS</span>
-          <h2 id="clues-title">Some answers are better<br /><em>found one moment at a time.</em></h2>
-          <p className="clue-intro">Open a clue if you like. The whole story is still waiting beyond it.</p>
+          <span className="eyebrow clues-eyebrow"><Sparkles size={15} aria-hidden="true" /> A LITTLE TRAIL OF SURPRISES</span>
+          <h2 id="clues-title">Three sweet little clues,<br /><em>one beautiful journey.</em></h2>
+          <p className="clue-intro">A few gentle hints are waiting here, Arisha. Open them whenever you feel like exploring.</p>
           <div className="clue-list">
             <details className="clue-card">
               <summary><span>01</span><strong>A message was kept safe.</strong><ChevronDown size={18} /></summary>
@@ -113,18 +181,42 @@ function Landing() {
           </div>
         </div>
       </motion.section>
+      <motion.section className="landing-wishes" aria-labelledby="year-wishes-title" initial={{ opacity: 0, y: 24 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, amount: 0.2 }}>
+        <div className="landing-wishes-inner">
+          <span className="eyebrow wishes-eyebrow"><Heart size={15} aria-hidden="true" /> LITTLE WISHES FOR YOUR YEAR</span>
+          <h2 id="year-wishes-title">May this year bring you<br /><em>the loveliest little things.</em></h2>
+          <p className="wishes-intro">A few more heartfelt wishes to keep close, for today and every new beginning ahead.</p>
+          <div className="year-wishes-grid">
+            <article className="year-wish-card">
+              <span className="year-wish-icon"><Sun size={20} aria-hidden="true" /></span>
+              <h3>Soft, peaceful days</h3>
+              <p>May calm mornings, kind people, and little moments of rest find their way to you.</p>
+            </article>
+            <article className="year-wish-card">
+              <span className="year-wish-icon"><Heart size={20} aria-hidden="true" /></span>
+              <h3>Reasons to smile</h3>
+              <p>May laughter show up often, and may you always feel loved for exactly who you are.</p>
+            </article>
+            <article className="year-wish-card">
+              <span className="year-wish-icon"><Sparkles size={20} aria-hidden="true" /></span>
+              <h3>Dreams in bloom</h3>
+              <p>May your hopes grow brighter with every brave step and every fresh beginning.</p>
+            </article>
+          </div>
+        </div>
+      </motion.section>
       <motion.section className="landing-finale" aria-labelledby="finale-title" initial={{ opacity: 0, y: 24 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, amount: 0.25 }}>
         <span className="finale-mark" aria-hidden="true"><Sparkles size={22} /></span>
         <span className="eyebrow">WHEN YOU'RE READY</span>
         <h2 id="finale-title">The next page is yours, Arisha.</h2>
         <p>Your private invitation opens the journey. The last surprise can wait until every chapter is complete.</p>
         <div className="finale-actions">
-          <a className="text-button" href="#opening" onClick={event => scrollToHash(event, 'opening')}>Return to the beginning <ArrowRight size={16} /></a>
-          <button className="text-button" onClick={() => navigate('/login')}>Creator access <ArrowRight size={16} /></button>
+          <a className="text-button" href="#top">Return to the beginning <ArrowRight size={16} /></a>
+          <a className="text-button" href="/login">Creator access <ArrowRight size={16} /></a>
         </div>
       </motion.section>
-    </main>
-  )
+    </div>
+  </>
 }
 
 function Login() {
@@ -885,7 +977,7 @@ function Admin() {
       setMessage('Film timeline saved as a draft. Export it for local rendering; publishing stays locked until all chapters are complete.')
     } catch (error: any) { setMessage(error.response?.data?.message || 'Could not save final film') }
   }
-  function downloadManifest() {
+  async function exportManifest() {
     if (!savedFilm) return
     const manifest = {
       title: filmTitle,
@@ -905,11 +997,32 @@ function Admin() {
         }
       })
     }
-    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
+    const file = new File([JSON.stringify(manifest, null, 2)], 'our-beautiful-secret-journey-manifest.json', { type: 'application/json' })
+    if (typeof navigator.share === 'function' && navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: 'Our Beautiful Secret Journey',
+          text: 'Final-film rendering manifest'
+        })
+        setMessage('Manifest shared successfully.')
+        return
+      } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') {
+          setMessage('Sharing cancelled. No file was sent.')
+          return
+        }
+        const reason = error instanceof Error ? error.message : 'Unknown sharing error'
+        setMessage(`Sharing failed (${reason}); downloading the manifest instead.`)
+      }
+    } else {
+      setMessage('File sharing is not available in this browser; download the manifest and attach it manually.')
+    }
+
+    const url = URL.createObjectURL(file)
     const link = document.createElement('a')
     link.href = url
-    link.download = 'our-beautiful-secret-journey-manifest.json'
+    link.download = file.name
     link.click()
     URL.revokeObjectURL(url)
   }
@@ -958,7 +1071,7 @@ function Admin() {
     ? 'Create a journey from Overview to unlock this section.'
     : message ? 'The dashboard could not load this section. Check the message above and retry.' : 'Your admin workspace is loading.'
   return <>
-    <div className="page-heading" id="overview"><div><span className="eyebrow">CONTROL CENTER</span><h1>Good evening, {getSession()?.name?.split(' ')[0] || 'Creator'}.</h1></div><div className="heading-actions">
+    <div className="page-heading" id="overview"><div><span className="eyebrow">YOUR PRIVATE CREATOR STUDIO</span><h1>Good evening, {getSession()?.name?.split(' ')[0] || 'Creator'}.</h1></div><div className="heading-actions">
       {data?.journey && <button className="small-button" onClick={() => setJourneyStatus(data.journey.status === 'active' ? 'paused' : 'active')}>{data.journey.status === 'active' ? 'Pause journey' : 'Activate journey'}</button>}
       {data?.journey && <button className="gold-button" disabled={data.journey.status !== 'active'} onClick={createQR}>Create QR invitation</button>}
       {!data?.journey && <button className="gold-button" onClick={() => setDialog('journey')}>Create journey</button>}
@@ -1041,7 +1154,7 @@ function Admin() {
       <div className="gallery-tools"><label className="gallery-search"><Search size={16} /><input value={adminMediaQuery} onChange={event => setAdminMediaQuery(event.target.value)} placeholder="Search title, chapter, purpose..." aria-label="Search admin media" /></label><label className="gallery-select"><span className="sr-only">Filter assets</span><select value={adminMediaFilter} onChange={event => setAdminMediaFilter(event.target.value)}><option value="all">All statuses and types</option><option value="image">Images</option><option value="video">Videos</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="rejected">Rejected</option></select></label></div>
       {media.length ? filteredAdminMedia.length ? <div className="gallery-grid">{filteredAdminMedia.map(asset => <article className="gallery-item" key={asset._id}>{asset.resourceType === 'video' ? <video src={asset.secureUrl} controls playsInline /> : <img src={asset.secureUrl} alt={asset.title || 'Journey media'} loading="lazy" />}<b>{asset.title || asset.resourceType}</b><small>{asset.stage?.title || 'Welcome media'} · {asset.approvalStatus}</small>{asset.approvalStatus === 'approved' && <a className="download-link" href={`${apiBaseUrl}/admin/media/${asset._id}/download`}>Download private copy</a>}{asset.approvalStatus === 'approved' && asset.purpose !== 'final-film' && <button className="text-button download-permission" onClick={() => updateDownloadPermission(asset, !asset.downloadAllowed)}>{asset.downloadAllowed ? 'Disable recipient downloads' : 'Allow recipient downloads'}</button>}</article>)}</div> : <p className="empty-state">No media matches those filters.</p> : <p className="empty-state">Media will appear here after Cloudinary is configured and files are uploaded.</p>}</section>}
     {data?.journey && <section className="panel admin-lower-panel final-studio" id="final-film">
-      <div className="panel-heading"><div><span>FINAL MEMORY STUDIO</span><h2>Our Beautiful Secret Journey</h2></div>{savedFilm && <button className="small-button" onClick={downloadManifest}>Export local-render manifest</button>}</div>
+      <div className="panel-heading"><div><span>FINAL MEMORY STUDIO</span><h2>Our Beautiful Secret Journey</h2></div>{savedFilm && <button className="small-button" onClick={exportManifest}>Export / share render manifest</button>}</div>
       <p className="film-note">Build the timeline from approved memories, export it for local FFmpeg rendering, then upload and publish the finished MP4. Rendering never runs inside Vercel functions.</p>
       <label className="film-field">Opening title<input value={filmTitle} maxLength={120} onChange={event => setFilmTitle(event.target.value)} /></label>
       <label className="film-field">Opening message<textarea value={filmOpening} maxLength={500} onChange={event => setFilmOpening(event.target.value)} /></label>
@@ -1279,11 +1392,24 @@ export default function App() {
       .finally(() => setAuthReady(true))
   }, [authReady])
   if (!authReady) return <main className="auth-page"><span className="eyebrow">PREPARING YOUR PRIVATE JOURNEY</span></main>
-  return <MotionConfig reducedMotion="user"><BrowserRouter><Routes>
+  return <MotionConfig reducedMotion="user"><>
+    <div className="floral-atmosphere" aria-hidden="true">
+      <span className="ambient-orb orb-one" />
+      <span className="ambient-orb orb-two" />
+      <span className="floral-bloom bloom-one">✿</span>
+      <span className="floral-bloom bloom-two">✾</span>
+      <span className="floating-petal petal-one" />
+      <span className="floating-petal petal-two" />
+      <span className="floating-petal petal-three" />
+      <span className="floating-petal petal-four" />
+      <span className="floating-petal petal-five" />
+    </div>
+    <BrowserRouter><Routes>
     <Route path="/" element={<Landing />} /><Route path="/login" element={<Login />} /><Route path="/forgot-password" element={<ForgotPassword />} /><Route path="/reset-password" element={<ResetPassword />} /><Route path="/setup" element={<SetupAdmin />} /><Route path="/invite/:token" element={<Invite />} />
     <Route path="/admin" element={<Protected role="admin"><Admin /></Protected>} />
     <Route path="/recipient" element={<Protected role="recipient"><Recipient /></Protected>} />
     <Route path="/recipient/final-reveal" element={<Protected role="recipient"><FinalReveal /></Protected>} />
     <Route path="*" element={<Navigate to="/" replace />} />
-  </Routes></BrowserRouter></MotionConfig>
+    </Routes></BrowserRouter>
+  </></MotionConfig>
 }
