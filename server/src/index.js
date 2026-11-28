@@ -14,4 +14,6 @@ async function start() {
   app.listen(port, () => console.log(`The Secret Journey API listening on ${port}`));
 }
 
-start();
+if (process.env.VERCEL !== '1') {
+  start();
+}

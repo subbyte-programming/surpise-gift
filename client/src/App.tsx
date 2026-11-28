@@ -2,16 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion'
 import { ArrowRight, Bell, ChevronDown, FileUp, Film, Image, LockKeyhole, Menu, Play, Search, Sparkles, Upload, X } from 'lucide-react'
-import axios from 'axios'
 import './App.css'
 import { AdminGiftHunt, RecipientGiftHunt } from './GiftHunt'
+import { api, apiBaseUrl } from './api'
 
 type User = { id: string; name: string; email: string; role: 'admin' | 'recipient' }
 type Stage = { _id: string; number: number; title: string; subtitle?: string; description?: string; status: string; participantRequirement?: number; requiredUploads?: number; letter?: { heading?: string; paragraphs?: string[]; requiredReadingSeconds?: number; imageUrl?: string; imageMediaId?: string }; quiz?: { questions?: any[]; passingMarks?: number; maxAttempts?: number }; instructionVideo?: string; instructionVideoUrl?: string; instructionMediaId?: string; coverMediaId?: string; coverImageUrl?: string; flyerMediaId?: string; flyerUrl?: string; letterProgress?: { markedRead?: boolean }; approvedParticipants?: number; latestAttempt?: { passed?: boolean; earnedMarks?: number; totalMarks?: number; reviewStatus?: string }; latestSubmission?: { status?: string } }
 type MediaAsset = { _id: string; title?: string; description?: string; tags?: string[]; secureUrl: string; resourceType: 'image' | 'video'; approvalStatus?: string; purpose?: string; durationSeconds?: number; createdAt?: string; downloadAllowed?: boolean; stage?: { _id?: string; number?: number; title?: string } }
 type UploadPurpose = 'memory' | 'instruction' | 'letter' | 'cover' | 'flyer' | 'welcome' | 'final-film'
-
-const api = axios.create({ baseURL: '/api', withCredentials: true })
 
 function setSession(user: User) {
   localStorage.removeItem('sj_token')
@@ -1041,7 +1039,7 @@ function Admin() {
     {data?.journey && <section className="panel admin-lower-panel" id="qr"><div className="panel-heading"><div><span>PRIVATE ACCESS</span><h2>QR invitations</h2></div><button className="small-button" disabled={data.journey.status !== 'active' || !data.stages.some((stage: Stage) => stage.status === 'active')} onClick={createQR}>Create invitation</button></div>{invitations.length ? invitations.map((invitation: any) => <div className="review-card qr-history-card" key={invitation._id}><b>{invitation.journey?.title || 'Journey invitation'}</b><small>{invitation.scans?.length || 0} unique scan(s) · {invitation.revokedAt ? 'revoked' : invitation.usedAt ? 'claimed' : invitation.expiresAt ? `expires ${new Date(invitation.expiresAt).toLocaleDateString()}` : 'no expiry'}</small>{invitation.scans?.map((scan: any, index: number) => <small key={`${scan.at}-${index}`}>Scan {new Date(scan.at).toLocaleString()} · {scan.device}</small>)}{!invitation.revokedAt && !invitation.usedAt && <button className="small-button reject-button" onClick={() => revokeInvitation(invitation._id)}>Revoke</button>}</div>) : <p className="empty-state">Create a private QR after activating the journey and publishing an available chapter.</p>}</section>}
     {data?.journey && <section className="panel admin-lower-panel" id="media-gallery"><div className="panel-heading"><div><span>PRIVATE ASSETS</span><h2>Media gallery</h2></div></div>
       <div className="gallery-tools"><label className="gallery-search"><Search size={16} /><input value={adminMediaQuery} onChange={event => setAdminMediaQuery(event.target.value)} placeholder="Search title, chapter, purpose..." aria-label="Search admin media" /></label><label className="gallery-select"><span className="sr-only">Filter assets</span><select value={adminMediaFilter} onChange={event => setAdminMediaFilter(event.target.value)}><option value="all">All statuses and types</option><option value="image">Images</option><option value="video">Videos</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="rejected">Rejected</option></select></label></div>
-      {media.length ? filteredAdminMedia.length ? <div className="gallery-grid">{filteredAdminMedia.map(asset => <article className="gallery-item" key={asset._id}>{asset.resourceType === 'video' ? <video src={asset.secureUrl} controls playsInline /> : <img src={asset.secureUrl} alt={asset.title || 'Journey media'} loading="lazy" />}<b>{asset.title || asset.resourceType}</b><small>{asset.stage?.title || 'Welcome media'} · {asset.approvalStatus}</small>{asset.approvalStatus === 'approved' && <a className="download-link" href={`/api/admin/media/${asset._id}/download`}>Download private copy</a>}{asset.approvalStatus === 'approved' && asset.purpose !== 'final-film' && <button className="text-button download-permission" onClick={() => updateDownloadPermission(asset, !asset.downloadAllowed)}>{asset.downloadAllowed ? 'Disable recipient downloads' : 'Allow recipient downloads'}</button>}</article>)}</div> : <p className="empty-state">No media matches those filters.</p> : <p className="empty-state">Media will appear here after Cloudinary is configured and files are uploaded.</p>}</section>}
+      {media.length ? filteredAdminMedia.length ? <div className="gallery-grid">{filteredAdminMedia.map(asset => <article className="gallery-item" key={asset._id}>{asset.resourceType === 'video' ? <video src={asset.secureUrl} controls playsInline /> : <img src={asset.secureUrl} alt={asset.title || 'Journey media'} loading="lazy" />}<b>{asset.title || asset.resourceType}</b><small>{asset.stage?.title || 'Welcome media'} · {asset.approvalStatus}</small>{asset.approvalStatus === 'approved' && <a className="download-link" href={`${apiBaseUrl}/admin/media/${asset._id}/download`}>Download private copy</a>}{asset.approvalStatus === 'approved' && asset.purpose !== 'final-film' && <button className="text-button download-permission" onClick={() => updateDownloadPermission(asset, !asset.downloadAllowed)}>{asset.downloadAllowed ? 'Disable recipient downloads' : 'Allow recipient downloads'}</button>}</article>)}</div> : <p className="empty-state">No media matches those filters.</p> : <p className="empty-state">Media will appear here after Cloudinary is configured and files are uploaded.</p>}</section>}
     {data?.journey && <section className="panel admin-lower-panel final-studio" id="final-film">
       <div className="panel-heading"><div><span>FINAL MEMORY STUDIO</span><h2>Our Beautiful Secret Journey</h2></div>{savedFilm && <button className="small-button" onClick={downloadManifest}>Export local-render manifest</button>}</div>
       <p className="film-note">Build the timeline from approved memories, export it for local FFmpeg rendering, then upload and publish the finished MP4. Rendering never runs inside Vercel functions.</p>
@@ -1051,7 +1049,7 @@ function Admin() {
         <label><input type="checkbox" checked={filmIds.includes(asset._id)} onChange={event => toggleFilmAsset(asset, event.target.checked)} />
           {asset.resourceType === 'video' ? <Film size={16} /> : <Image size={16} />}<span>{asset.title || asset.resourceType}<small>{asset.stage?.title || 'Journey memory'}</small></span>
         </label>
-        <a className="download-link" href={`/api/admin/media/${asset._id}/download`}>Download local clip</a>
+        <a className="download-link" href={`${apiBaseUrl}/admin/media/${asset._id}/download`}>Download local clip</a>
       </div>)}</div> : <p className="empty-state">Approved media will be available for the film timeline.</p>}
       {filmIds.length > 0 && <div className="film-timeline-editor"><h3>Timeline order and captions</h3>{filmIds.map((id, index) => {
         const asset = approvedMedia.find(item => item._id === id)
@@ -1250,7 +1248,7 @@ function MemoryGallery() {
       <div className="gallery-item-copy"><b>{asset.title || 'A precious memory'}</b><small>{asset.stage?.title || (asset.purpose === 'final-film' ? 'Final reveal' : 'Journey memory')}</small>
         <div className="gallery-tags">{getMediaCategories(asset).slice(1, 3).map(label => <span key={label}>{label}</span>)}</div>
         {asset.createdAt && <small>{new Date(asset.createdAt).toLocaleDateString()}</small>}
-        {asset.downloadAllowed && <a className="download-link" href={`/api/recipient/media/${asset._id}/download`}>Download approved copy</a>}
+        {asset.downloadAllowed && <a className="download-link" href={`${apiBaseUrl}/recipient/media/${asset._id}/download`}>Download approved copy</a>}
       </div>
     </article>)}</div> : <p className="empty-state">No memories match those filters.</p> : <p className="empty-state">Approved photographs, letters, and videos will appear here.</p>}
     {selected && <div className="gallery-lightbox" role="dialog" aria-modal="true" aria-label={selected.title || 'Memory preview'} onClick={() => setSelected(null)}>
@@ -1259,7 +1257,7 @@ function MemoryGallery() {
         {selected.resourceType === 'video' ? <video ref={lightboxVideoRef} src={selected.secureUrl} controls autoPlay playsInline controlsList="nodownload" /> : <img src={selected.secureUrl} alt={selected.title || 'Approved memory'} />}
         <div><b>{selected.title || 'A precious memory'}</b><small>{selected.stage?.title || selected.description}</small>
           {selected.resourceType === 'video' && <button className="small-button" onClick={enterFullscreen}>Watch full screen</button>}
-          {selected.downloadAllowed && <a className="download-link" href={`/api/recipient/media/${selected._id}/download`}>Download approved copy</a>}
+          {selected.downloadAllowed && <a className="download-link" href={`${apiBaseUrl}/recipient/media/${selected._id}/download`}>Download approved copy</a>}
         </div>
       </div>
     </div>}

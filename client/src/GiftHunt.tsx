@@ -3,8 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { ArrowDown, ArrowRight, ArrowUp, Check, Gift, Image, LockKeyhole, Sparkles, Upload } from 'lucide-react'
 import axios from 'axios'
 import './GiftHunt.css'
-
-const api = axios.create({ baseURL: '/api', withCredentials: true })
+import { api } from './api'
 
 type GiftNote = {
   _id?: string
