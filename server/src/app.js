@@ -488,6 +488,8 @@ app.get('/api/health', (_req, res) => res.json({
   database: mongoose.connection.readyState === 1 ? 'connected' : process.env.MONGODB_URI ? 'configured' : 'not_configured'
 }));
 
+app.get('/', (_req, res) => res.json({ status: 'ok', message: 'The Secret Journey API is running' }));
+
 function normalizeEmail(email) {
   if (typeof email !== 'string') return null;
   const normalized = email.trim().toLowerCase();
