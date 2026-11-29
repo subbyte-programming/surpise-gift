@@ -290,6 +290,9 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.ok(verified.headers['set-cookie'][0].includes('HttpOnly'));
     recipientId = verified.body.user.id;
     const recipientHeaders = { Cookie: verified.headers['set-cookie'], Origin: origin };
+    const journeyWithoutGiftHunt = await request(app).get('/api/recipient/journey').set(recipientHeaders);
+    assert.equal(journeyWithoutGiftHunt.status, 200);
+    assert.equal(journeyWithoutGiftHunt.body.journey.giftHuntStatus, null);
     const resetToken = crypto.randomBytes(32).toString('hex');
     await User.updateOne({ _id: recipientId }, { $set: {
       passwordResetTokenHash: crypto.createHash('sha256').update(resetToken).digest('hex'),
@@ -732,8 +735,12 @@ test('production journey flow persists private content and approval in Atlas', {
       status: 'published'
     });
     assert.equal(configuredHunt.status, 200);
+    const recipientJourneyWithPublishedHunt = await request(app).get('/api/recipient/journey').set(recipientHeaders);
+    assert.equal(recipientJourneyWithPublishedHunt.body.journey.giftHuntStatus, 'published');
     const pausedHunt = await request(app).patch(`/api/admin/gift-hunt/${journeyId}`).set(adminHeaders).send({ status: 'paused' });
     assert.equal(pausedHunt.status, 200);
+    const recipientJourneyWithPausedHunt = await request(app).get('/api/recipient/journey').set(recipientHeaders);
+    assert.equal(recipientJourneyWithPausedHunt.body.journey.giftHuntStatus, 'paused');
     const pausedRecipientView = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
     assert.equal(pausedRecipientView.status, 403);
     const resumedHunt = await request(app).patch(`/api/admin/gift-hunt/${journeyId}`).set(adminHeaders).send({ status: 'published' });

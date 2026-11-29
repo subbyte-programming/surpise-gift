@@ -1692,6 +1692,7 @@ app.get('/api/recipient/journey', auth('recipient'), async (req, res) => {
     journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
     delete journeyData.settings.welcomeMedia;
   }
+  journeyData.giftHuntStatus = giftHunt?.status || null;
   const decoratedStages = await Promise.all(stages.map(async stage => {
     if (stage.status === 'locked' || stage.status === 'draft') {
       return { _id: stage._id, number: stage.number, status: 'locked' };

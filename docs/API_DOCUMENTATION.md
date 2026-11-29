@@ -76,7 +76,7 @@ The Express API is mounted under `/api`. Local development serves it on port 500
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/recipient/journey` | Load the recipient's journey, safe stage summaries, and final-reveal availability. |
+| `GET` | `/api/recipient/journey` | Load the recipient's journey, safe stage summaries, final-reveal availability, and gift-hunt status (`null`, `draft`, `published`, `paused`, or `completed`). |
 | `POST` | `/api/recipient/welcome-progress` | Record welcome-video playback progress. |
 | `GET` | `/api/recipient/stages/:stageId` | Load an accessible stage. |
 | `GET` | `/api/recipient/quizzes/:stageId` | Load quiz questions without answer keys. |
