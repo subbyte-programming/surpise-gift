@@ -19,8 +19,11 @@ const stageSchema = new Schema({
   journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
   number: { type: Number, required: true },
   title: { type: String, required: true },
+  type: { type: String, enum: ['story', 'quiz', 'memory', 'mixed'], default: 'mixed' },
   subtitle: String,
   description: String,
+  instructions: { type: String, maxlength: 5000 },
+  completionMessage: { type: String, maxlength: 2000 },
   coverImage: String,
   instructionVideo: String,
   coverMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
@@ -64,6 +67,7 @@ const journeySchema = new Schema({
 
 const qrSchema = new Schema({
   journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
+  label: { type: String, trim: true, maxlength: 100 },
   tokenHash: { type: String, required: true, unique: true },
   verificationCodeHash: { type: String, required: true },
   expiresAt: Date,
@@ -90,6 +94,23 @@ const notificationSchema = new Schema({
   link: String,
   read: { type: Boolean, default: false }
 }, { timestamps: true });
+
+const helpConversationSchema = new Schema({
+  journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
+  recipient: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  status: { type: String, enum: ['open', 'resolved'], default: 'open', required: true },
+  resolvedAt: Date,
+  resolvedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+  messages: [{
+    senderRole: { type: String, enum: ['admin', 'recipient'], required: true },
+    sender: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    body: { type: String, trim: true, required: true, maxlength: 2000 },
+    stage: { type: Schema.Types.ObjectId, ref: 'Stage' },
+    attachment: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
+    createdAt: { type: Date, default: Date.now }
+  }]
+}, { timestamps: true });
+helpConversationSchema.index({ journey: 1, recipient: 1 }, { unique: true });
 
 const letterProgressSchema = new Schema({
   journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
@@ -142,7 +163,7 @@ const mediaAssetSchema = new Schema({
   format: { type: String, match: /^[a-z0-9]{2,8}$/i },
   resourceType: { type: String, enum: ['image', 'video'], required: true },
   durationSeconds: { type: Number, min: 0 },
-  purpose: { type: String, enum: ['memory', 'instruction', 'letter', 'cover', 'flyer', 'welcome', 'final-film', 'gift-preview', 'gift-note', 'gift-proof'], default: 'memory' },
+  purpose: { type: String, enum: ['memory', 'instruction', 'letter', 'cover', 'flyer', 'welcome', 'final-film', 'gift-preview', 'gift-note', 'gift-proof', 'help-attachment'], default: 'memory' },
   secureUrl: String,
   title: String,
   description: String,
@@ -262,6 +283,7 @@ module.exports = {
   QRInvitation: mongoose.models.QRInvitation || mongoose.model('QRInvitation', qrSchema),
   Submission: mongoose.models.Submission || mongoose.model('Submission', submissionSchema),
   Notification: mongoose.models.Notification || mongoose.model('Notification', notificationSchema),
+  HelpConversation: mongoose.models.HelpConversation || mongoose.model('HelpConversation', helpConversationSchema),
   LetterProgress: mongoose.models.LetterProgress || mongoose.model('LetterProgress', letterProgressSchema),
   QuizAttempt: mongoose.models.QuizAttempt || mongoose.model('QuizAttempt', quizAttemptSchema),
   FamilyParticipant: mongoose.models.FamilyParticipant || mongoose.model('FamilyParticipant', participantSchema),

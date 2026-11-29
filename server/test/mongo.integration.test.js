@@ -49,7 +49,7 @@ test('production journey flow persists private content and approval in Atlas', {
 
   const app = require('../src/app');
   const { processNextPasswordResetJob } = require('../src/password-reset-queue');
-  const { User, Journey, Stage, QRInvitation, Submission, Notification, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
+  const { User, Journey, Stage, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
   const adminEmail = `integration-admin-${crypto.randomUUID()}@example.invalid`;
   const recipientEmail = `integration-recipient-${crypto.randomUUID()}@example.invalid`;
   let adminId;
@@ -96,15 +96,61 @@ test('production journey flow persists private content and approval in Atlas', {
       .send({ title: 'Automated Integration Journey', recipientName: 'Test Recipient', recipientEmail });
     assert.equal(response.status, 201);
     journeyId = response.body._id;
+    response = await request(app).get(`/api/admin/dashboard?journeyId=${journeyId}`).set(adminHeaders);
+    assert.equal(response.status, 200);
+    assert.equal(String(response.body.journey._id), String(journeyId));
+    assert.ok(response.body.journeys.some(journey => String(journey._id) === String(journeyId)));
+    response = await request(app).get('/api/admin/dashboard?journeyId=invalid').set(adminHeaders);
+    assert.equal(response.status, 400);
+
+    response = await request(app).post('/api/admin/stages').set(adminHeaders)
+      .send({ title: 'Missing journey ID' });
+    assert.equal(response.status, 400);
+    response = await request(app).post('/api/admin/stages').set(adminHeaders)
+      .send({ journeyId, title: 'Invalid stage type', type: 'unsupported' });
+    assert.equal(response.status, 400);
+    response = await request(app).post('/api/admin/qr').set(adminHeaders)
+      .send({ journeyId, verificationCode: { invalid: true } });
+    assert.equal(response.status, 400);
+    response = await request(app).post('/api/admin/qr').set(adminHeaders)
+      .send({ journeyId, verificationCode: 'test-private-code-456' });
+    assert.equal(response.status, 409);
+    assert.match(response.body.message, /Activate the journey/);
+    response = await request(app).patch(`/api/admin/journey/${journeyId}/status`).set(adminHeaders).send({ status: 'active' });
+    assert.equal(response.status, 200);
+    response = await request(app).post('/api/admin/qr').set(adminHeaders)
+      .send({ journeyId, verificationCode: 'test-private-code-456' });
+    assert.equal(response.status, 409);
+    assert.match(response.body.message, /Publish an available stage/);
+    response = await request(app).post('/api/admin/qr').set(adminHeaders)
+      .send({ journeyId, verificationCode: 'test-private-code-456', expiresAt: '2000-01-01T00:00:00.000Z' });
+    assert.equal(response.status, 400);
 
     const firstStage = await request(app).post('/api/admin/stages').set(adminHeaders)
-      .send({ journeyId, title: 'Integration Chapter', participantRequirement: 4, requiredUploads: 1 });
+      .send({
+        journeyId, title: 'Integration Chapter', type: 'story', participantRequirement: 4, requiredUploads: 1,
+        instructions: 'Read the chapter instructions.', completionMessage: 'A saved completion message.', status: 'draft'
+      });
     const nextStage = await request(app).post('/api/admin/stages').set(adminHeaders)
       .send({ journeyId, title: 'Next Integration Chapter' });
     assert.equal(firstStage.status, 201);
     assert.equal(nextStage.status, 201);
     const stageId = firstStage.body._id;
+    assert.equal(firstStage.body.number, 1);
+    assert.equal(firstStage.body.type, 'story');
+    assert.equal(firstStage.body.status, 'draft');
+    assert.equal(firstStage.body.instructions, 'Read the chapter instructions.');
+    assert.equal(firstStage.body.completionMessage, 'A saved completion message.');
+    assert.equal(nextStage.body.number, 2);
     assert.equal(firstStage.body.requiredUploads, 1);
+    response = await request(app).post('/api/admin/qr').set(adminHeaders)
+      .send({ journeyId, verificationCode: 'test-private-code-456' });
+    assert.equal(response.status, 409);
+    response = await request(app).patch(`/api/admin/stages/${stageId}/status`).set(adminHeaders).send({ status: 'active' });
+    assert.equal(response.status, 200);
+    response = await request(app).post('/api/admin/stages').set(adminHeaders)
+      .send({ journeyId, title: 'Second active stage', status: 'active' });
+    assert.equal(response.status, 409);
     const duplicatedStage = await request(app).post(`/api/admin/stages/${nextStage.body._id}/duplicate`).set(adminHeaders);
     assert.equal(duplicatedStage.status, 201);
     assert.notEqual(duplicatedStage.body._id, nextStage.body._id);
@@ -179,6 +225,8 @@ test('production journey flow persists private content and approval in Atlas', {
     }
 
     response = await request(app).patch(`/api/admin/stages/${stageId}`).set(adminHeaders).send({
+      instructions: 'Follow this updated step.',
+      completionMessage: 'You made it through this chapter.',
       letter: { heading: 'Private Test Letter', paragraphs: ['A private integration paragraph.'], requiredReadingSeconds: 1 },
       quiz: {
         questions: [{ prompt: 'Choose the correct word', type: 'multiple_choice', options: ['memory', 'other'], answer: 'memory', marks: 1 }],
@@ -188,21 +236,49 @@ test('production journey flow persists private content and approval in Atlas', {
     });
     assert.equal(response.status, 200);
     assert.equal(response.body.quiz.questions[0].answer, undefined);
+    assert.equal(response.body.instructions, 'Follow this updated step.');
+    assert.equal(response.body.completionMessage, 'You made it through this chapter.');
+
+    response = await request(app).get(`/api/admin/journey/${journeyId}/preview`).set(adminHeaders);
+    assert.equal(response.status, 200);
+    const previewStage = response.body.stages.find(stage => String(stage._id) === String(stageId));
+    assert.equal(previewStage.instructions, 'Follow this updated step.');
+    assert.equal(previewStage.completionMessage, 'You made it through this chapter.');
+    assert.equal(previewStage.letter.heading, 'Private Test Letter');
+    assert.equal(previewStage.quiz.questions[0].answer, undefined);
+    assert.equal(await JourneySession.countDocuments({ journey: journeyId }), 0);
+    const unauthorizedPreview = await request(app).get(`/api/admin/journey/${journeyId}/preview`);
+    assert.equal(unauthorizedPreview.status, 401);
 
     response = await request(app).patch(`/api/admin/journey/${journeyId}/status`).set(adminHeaders).send({ status: 'active' });
     assert.equal(response.status, 200);
     const qr = await request(app).post('/api/admin/qr').set(adminHeaders)
-      .send({ journeyId, verificationCode: 'test-private-code-456' });
+      .send({ journeyId, label: 'TEST QR invitation', verificationCode: 'test-private-code-456' });
     assert.equal(qr.status, 201);
+    assert.equal(qr.body.label, 'TEST QR invitation');
     assert.equal(qr.body.svg.includes('test-private-code-456'), false);
+    assert.match(qr.body.png, /^data:image\/png;base64,/);
+    const qrPngBytes = Buffer.from(qr.body.png.slice('data:image/png;base64,'.length), 'base64');
+    assert.equal(qrPngBytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.ok(qrPngBytes.length > 100);
 
     const invitationToken = qr.body.recipientUrl.split('/').pop();
-    response = await request(app).post(`/api/invitations/${invitationToken}/scan`);
-    assert.equal(response.status, 200);
-    assert.equal(response.body.journeyTitle, undefined);
-    response = await request(app).post(`/api/invitations/${invitationToken}/scan`);
-    assert.equal(response.status, 200);
+    const readOnlyInvitationPreview = await request(app).get(`/api/invitations/${invitationToken}/preview`);
+    assert.equal(readOnlyInvitationPreview.status, 200);
+    assert.equal(readOnlyInvitationPreview.body.readOnlyPreview, true);
+    assert.equal(readOnlyInvitationPreview.body.journeyTitle, 'Automated Integration Journey');
+    const previewedInvitation = await QRInvitation.findById(qr.body.invitationId);
+    assert.equal(previewedInvitation.scans.length, 0);
+    assert.equal(await JourneySession.countDocuments({ qrInvitation: qr.body.invitationId }), 0);
+    const scanResponses = await Promise.all(Array.from({ length: 2 }, () =>
+      request(app).post(`/api/invitations/${invitationToken}/scan`)
+    ));
+    for (const scanResponse of scanResponses) {
+      assert.equal(scanResponse.status, 200);
+      assert.equal(scanResponse.body.journeyTitle, 'Automated Integration Journey');
+    }
     const invitationRecord = await QRInvitation.findById(qr.body.invitationId);
+    assert.equal(invitationRecord.label, 'TEST QR invitation');
     assert.equal(invitationRecord.scans.length, 1);
     assert.equal(await JourneySession.countDocuments({ qrInvitation: invitationRecord._id, verifiedAt: { $exists: false } }), 1);
     const verified = await request(app).post(`/api/invitations/${invitationToken}/verify`)
@@ -243,6 +319,59 @@ test('production journey flow persists private content and approval in Atlas', {
     });
     assert.equal(recipientLogin.status, 200);
     recipientHeaders.Cookie = recipientLogin.headers['set-cookie'];
+    const unauthenticatedHelp = await request(app).get('/api/recipient/help');
+    assert.equal(unauthenticatedHelp.status, 401);
+    const wrongRoleHelp = await request(app).get('/api/admin/help').set(recipientHeaders);
+    assert.equal(wrongRoleHelp.status, 403);
+    const helpSignature = await request(app).post('/api/recipient/upload/signature').set(recipientHeaders).send({
+      journeyId, stageId, purpose: 'help-attachment'
+    });
+    assert.equal(helpSignature.status, 200);
+    assert.equal(helpSignature.body.allowedFormats, 'jpg,jpeg,png,webp');
+    assert.match(helpSignature.body.folder, /\/help-attachment$/);
+    const helpAttachmentResponse = await withSyntheticCloudinaryAsset(
+      helpSignature.body.folder,
+      helpSignature.body.publicId,
+      () => request(app).post('/api/recipient/media/confirm').set(recipientHeaders).send({
+        journeyId, stageId, purpose: 'help-attachment', publicId: helpSignature.body.publicId,
+        secureUrl: 'https://res.cloudinary.com/test-cloud/image/authenticated/help-attachment.png',
+        resourceType: 'image', title: 'Private help attachment'
+      })
+    );
+    assert.equal(helpAttachmentResponse.status, 201);
+    assert.equal(helpAttachmentResponse.body.purpose, 'help-attachment');
+    let helpResponse = await request(app).post('/api/recipient/help').set(recipientHeaders).send({
+      stageId, message: 'I need help with this chapter.'
+    });
+    assert.equal(helpResponse.status, 201);
+    assert.equal(helpResponse.body.conversation.messages[0].body, 'I need help with this chapter.');
+    const helpConversationId = helpResponse.body.conversation._id;
+    helpResponse = await request(app).post('/api/recipient/help').set(recipientHeaders).send({
+      stageId, attachmentId: helpAttachmentResponse.body._id, message: 'Here is a private screenshot.'
+    });
+    assert.equal(helpResponse.status, 201);
+    assert.ok(helpResponse.body.conversation.messages[1].attachment.secureUrl);
+    assert.equal(helpResponse.body.conversation.messages[1].attachment.cloudinaryPublicId, undefined);
+    const adminHelp = await request(app).get('/api/admin/help').set(adminHeaders);
+    assert.equal(adminHelp.status, 200);
+    assert.equal(adminHelp.body.conversations.length, 1);
+    assert.equal(String(adminHelp.body.conversations[0]._id), String(helpConversationId));
+    const unauthorizedAdminHelp = await request(app).get('/api/admin/help');
+    assert.equal(unauthorizedAdminHelp.status, 401);
+    let helpReply = await request(app).post(`/api/admin/help/${helpConversationId}/messages`).set(adminHeaders)
+      .send({ message: 'I can help you with that.' });
+    assert.equal(helpReply.status, 200);
+    let recipientHelp = await request(app).get('/api/recipient/help').set(recipientHeaders);
+    assert.equal(recipientHelp.status, 200);
+    assert.equal(recipientHelp.body.conversation.messages[2].body, 'I can help you with that.');
+    const resolvedHelp = await request(app).post(`/api/admin/help/${helpConversationId}/resolve`).set(adminHeaders);
+    assert.equal(resolvedHelp.status, 200);
+    assert.equal(resolvedHelp.body.conversation.status, 'resolved');
+    helpResponse = await request(app).post('/api/recipient/help').set(recipientHeaders).send({
+      stageId, message: 'I have one more question.'
+    });
+    assert.equal(helpResponse.body.conversation.status, 'open');
+    assert.equal(helpResponse.body.conversation.messages.length, 4);
     const smtpKeys = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM', 'CLIENT_ORIGIN'];
     const previousSmtpEnv = Object.fromEntries(smtpKeys.map(key => [key, process.env[key]]));
     try {
@@ -762,6 +891,7 @@ test('production journey flow persists private content and approval in Atlas', {
       await Promise.all([
         GiftDiscovery.deleteMany({ journey: journeyId }),
         GiftHunt.deleteMany({ journey: journeyId }),
+        HelpConversation.deleteMany({ journey: journeyId }),
         JourneySession.deleteMany({ journey: journeyId }),
         LetterProgress.deleteMany({ journey: journeyId }),
         QuizAttempt.deleteMany({ journey: journeyId }),

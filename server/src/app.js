@@ -13,7 +13,7 @@ const { createPrivateMediaUrl, getPrivateMediaTtl } = require('./media-delivery'
 const auth = require('./middleware/auth');
 const { getJwtSecret } = require('./middleware/auth');
 const { connectDatabase } = require('./config/db');
-const { User, Journey, Stage, QRInvitation, Submission, Notification, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery } = require('./models');
+const { User, Journey, Stage, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery } = require('./models');
 
 const app = express();
 app.use(helmet({
@@ -57,6 +57,7 @@ app.use((req, res, next) => {
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 20 }));
 const loginRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false });
 const passwordResetRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
+const helpMessageRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false });
 app.use('/api/auth/forgot-password', passwordResetRateLimit);
 app.use('/api/auth/reset-password', passwordResetRateLimit);
 app.use('/api/invitations', rateLimit({ windowMs: 15 * 60 * 1000, limit: 8 }));
@@ -168,6 +169,30 @@ function mediaForResponse(asset) {
   delete result.cloudinaryPublicId;
   delete result.owner;
   return result;
+}
+
+function helpConversationForResponse(conversation, includeRecipient = false) {
+  const result = conversation.toObject ? conversation.toObject() : conversation;
+  return {
+    _id: result._id,
+    status: result.status,
+    updatedAt: result.updatedAt,
+    resolvedAt: result.resolvedAt,
+    resolvedBy: result.resolvedBy?.name || null,
+    ...(includeRecipient ? {
+      journey: result.journey ? { _id: result.journey._id, title: result.journey.title } : undefined,
+      recipient: result.recipient ? { _id: result.recipient._id, name: result.recipient.name, email: result.recipient.email } : undefined
+    } : {}),
+    messages: (result.messages || []).map(message => ({
+      _id: message._id,
+      senderRole: message.senderRole,
+      senderName: message.senderRole === 'admin' ? 'Your creator' : message.sender?.name || 'You',
+      body: message.body,
+      stage: message.stage ? { _id: message.stage._id, number: message.stage.number, title: message.stage.title } : null,
+      attachment: message.attachment?._id ? mediaForResponse(message.attachment) : null,
+      createdAt: message.createdAt
+    }))
+  };
 }
 
 function getAttachmentDeliveryUrl(asset) {
@@ -653,19 +678,23 @@ app.get('/api/admin/dashboard', auth('admin'), async (_req, res) => {
     privateMediaDelivery: cloudinaryConfigured ? 'expiring-private-download' : 'unavailable',
     privateMediaUrlTtlSeconds: cloudinaryConfigured ? getPrivateMediaTtl() : null
   };
-  if (!process.env.MONGODB_URI) return res.json({ journey: demo.journey, stages: demo.stages, configuration, stats: { totalJourneys: 1, totalStages: 4, totalRecipients: 1, qrScans: 1, activeInvitations: 1, pendingApprovals: 2, approvedSubmissions: 8, rejectedSubmissions: 1, photos: 12, videos: 5, participants: 4, completedStages: 1, progress: 25 } });
-  const journey = await Journey.findOne({ admin: _req.user.id }).sort({ createdAt: -1 }).populate('settings.welcomeMedia');
-  const [stages, stats] = await Promise.all([
-    journey ? Stage.find({ journey: journey._id }).sort({ number: 1 }) : [],
+  if (!process.env.MONGODB_URI) return res.json({ journey: demo.journey, journeys: [demo.journey], stages: demo.stages, configuration, stats: { totalJourneys: 1, totalStages: 4, totalRecipients: 1, qrScans: 1, activeInvitations: 1, pendingApprovals: 2, approvedSubmissions: 8, rejectedSubmissions: 1, photos: 12, videos: 5, participants: 4, completedStages: 1, progress: 25 } });
+  if (_req.query.journeyId && !validObjectId(_req.query.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const journeyQuery = { admin: _req.user.id, ...(_req.query.journeyId ? { _id: _req.query.journeyId } : {}) };
+  const [journey, journeys, stats] = await Promise.all([
+    Journey.findOne(journeyQuery).sort({ createdAt: -1 }).populate('settings.welcomeMedia'),
+    Journey.find({ admin: _req.user.id }).sort({ createdAt: -1 }).select('_id title status createdAt').lean(),
     getAdminDashboardStats(_req.user.id)
   ]);
-  if (!journey) return res.json({ journey: null, stages, stats, configuration });
+  if (_req.query.journeyId && !journey) return res.status(404).json({ message: 'Journey not found' });
+  const stages = journey ? await Stage.find({ journey: journey._id }).sort({ number: 1 }) : [];
+  if (!journey) return res.json({ journey: null, journeys, stages, stats, configuration });
   const journeyData = journey.toObject();
   if (journeyData.settings?.welcomeMedia) {
     journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
     delete journeyData.settings.welcomeMedia;
   }
-  res.json({ journey: journeyData, stages, stats, configuration });
+  res.json({ journey: journeyData, journeys, stages, stats, configuration });
 });
 
 app.get('/api/admin/journey', auth('admin'), async (req, res) => {
@@ -679,6 +708,73 @@ app.get('/api/admin/journey', auth('admin'), async (req, res) => {
     delete journeyData.settings.welcomeMedia;
   }
   res.json({ journey: journeyData, stages });
+});
+
+app.get('/api/admin/journey/:journeyId/preview', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'A database-backed journey is required for recipient preview' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id }).populate('settings.welcomeMedia');
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const [stages, film, giftHunt] = await Promise.all([
+    Stage.find({ journey: journey._id }).sort({ number: 1 })
+      .populate('instructionMedia').populate('coverMedia').populate('flyerMedia').populate('letter.imageMedia'),
+    FinalFilm.findOne({ journey: journey._id }).select('title openingMessage endingMessage publishedAt renderedAsset.mediaAsset'),
+    GiftHunt.findOne({ journey: journey._id }).select('status finalReveal.target')
+  ]);
+  const journeyData = journey.toObject();
+  delete journeyData.recipientEmail;
+  if (journeyData.settings?.welcomeMedia) {
+    journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
+    delete journeyData.settings.welcomeMedia;
+  }
+  const renderedMedia = film?.renderedAsset?.mediaAsset
+    ? await MediaAsset.findOne({
+      _id: film.renderedAsset.mediaAsset,
+      journey: journey._id,
+      purpose: 'final-film',
+      resourceType: 'video',
+      approvalStatus: 'approved'
+    })
+    : null;
+  const finalRevealPublished = Boolean(film?.publishedAt && renderedMedia);
+  const giftHuntAllowsFinalFilm = giftHunt?.finalReveal?.target !== 'final-film' || giftHunt.status === 'completed';
+  const finalRevealAvailable = Boolean(
+    stages.length && stages.every(stage => stage.status === 'completed')
+    && finalRevealPublished && giftHuntAllowsFinalFilm
+  );
+  res.json({
+    journey: journeyData,
+    stages: stages.map(stage => stageForResponse(stage, true)),
+    finalReveal: {
+      available: finalRevealAvailable,
+      published: finalRevealPublished,
+      title: film?.title || '',
+      openingMessage: film?.openingMessage || '',
+      endingMessage: film?.endingMessage || '',
+      video: renderedMedia ? mediaForResponse(renderedMedia) : null
+    }
+  });
+});
+
+app.get('/api/invitations/:token/preview', async (req, res) => {
+  const { token } = req.params;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return res.status(400).json({ message: 'Invalid invitation' });
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Invitation preview requires MongoDB' });
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const invitation = await QRInvitation.findOne({
+    tokenHash,
+    revokedAt: { $exists: false },
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }]
+  }).populate('journey', 'title recipientName status');
+  if (!invitation) return res.status(404).json({ message: 'Invitation is invalid, expired or revoked' });
+  if (invitation.usedAt) return res.status(409).json({ message: 'This invitation has already been claimed' });
+  if (invitation.journey.status !== 'active') return res.status(403).json({ message: 'This journey is not active yet' });
+  res.json({
+    journeyTitle: invitation.journey.title,
+    recipientName: invitation.journey.recipientName,
+    requiresVerification: true,
+    readOnlyPreview: true
+  });
 });
 
 app.get('/api/admin/gift-hunt/:journeyId', auth('admin'), async (req, res) => {
@@ -1218,17 +1314,26 @@ app.patch('/api/admin/journey/:journeyId', auth('admin'), async (req, res) => {
 
 app.post('/api/admin/stages', auth('admin'), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Configure MONGODB_URI before creating stages' });
-  const { journeyId, title, subtitle, description, participantRequirement, requiredUploads, status, letter, quiz } = req.body || {};
-  if (!title?.trim()) return res.status(400).json({ message: 'Stage title is required' });
+  const { journeyId, title, type, subtitle, description, instructions, completionMessage, participantRequirement, requiredUploads, status, letter, quiz } = req.body || {};
+  if (!validObjectId(journeyId)) return res.status(400).json({ message: 'A valid journey ID is required to create a stage' });
+  if (typeof title !== 'string' || !title.trim()) return res.status(400).json({ message: 'Stage title is required' });
+  if (type !== undefined && !['story', 'quiz', 'memory', 'mixed'].includes(type)) return res.status(400).json({ message: 'Stage type must be story, quiz, memory, or mixed' });
+  if (instructions !== undefined && (typeof instructions !== 'string' || instructions.length > 5000)) return res.status(400).json({ message: 'Recipient instructions must be 5,000 characters or fewer' });
+  if (completionMessage !== undefined && (typeof completionMessage !== 'string' || completionMessage.length > 2000)) return res.status(400).json({ message: 'Completion message must be 2,000 characters or fewer' });
   if (status !== undefined && !['draft', 'active', 'locked'].includes(status)) return res.status(400).json({ message: 'Stage status is invalid' });
   if (requiredUploads !== undefined && (!Number.isInteger(Number(requiredUploads)) || Number(requiredUploads) < 0 || Number(requiredUploads) > 20)) return res.status(400).json({ message: 'Required uploads must be a whole number between 0 and 20' });
   if (participantRequirement !== undefined && (!Number.isInteger(Number(participantRequirement)) || Number(participantRequirement) < 0 || Number(participantRequirement) > 20)) return res.status(400).json({ message: 'Required participants must be a whole number between 0 and 20' });
   if (quiz !== undefined && (!quiz || !Array.isArray(quiz.questions))) return res.status(400).json({ message: 'Quiz configuration must include a questions list' });
   const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
   if (!journey) return res.status(404).json({ message: 'Journey not found' });
-  const number = await Stage.countDocuments({ journey: journey._id }) + 1;
+  if (status === 'active' && await Stage.exists({ journey: journey._id, status: 'active' })) {
+    return res.status(409).json({ message: 'A stage is already published. Save this stage as a draft, then use Publish to replace the currently active stage.' });
+  }
+  const lastStage = await Stage.findOne({ journey: journey._id }).sort({ number: -1 }).select('number').lean();
+  const number = (lastStage?.number || 0) + 1;
   const stage = await Stage.create({
-    journey: journey._id, number, title: title.trim(), subtitle, description,
+    journey: journey._id, number, title: title.trim(), type: type || 'mixed', subtitle, description,
+    instructions, completionMessage,
     participantRequirement: Number(participantRequirement) || 0,
     requiredUploads: Number(requiredUploads) || 0,
     letter, quiz,
@@ -1283,13 +1388,25 @@ app.patch('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
   if (!stage) return res.status(404).json({ message: 'Stage not found' });
   const journey = await Journey.findOne({ _id: stage.journey, admin: req.user.id });
   if (!journey) return res.status(403).json({ message: 'Not authorized to edit this stage' });
-  const { title, subtitle, description, coverImage, instructionVideo, participantRequirement, requiredUploads, unlockRequirements, letter, quiz } = req.body || {};
+  const { title, type, subtitle, description, instructions, completionMessage, coverImage, instructionVideo, participantRequirement, requiredUploads, unlockRequirements, letter, quiz } = req.body || {};
   if (title !== undefined) {
-    if (!title.trim()) return res.status(400).json({ message: 'Stage title cannot be empty' });
+    if (typeof title !== 'string' || !title.trim()) return res.status(400).json({ message: 'Stage title cannot be empty' });
     stage.title = title.trim();
+  }
+  if (type !== undefined) {
+    if (!['story', 'quiz', 'memory', 'mixed'].includes(type)) return res.status(400).json({ message: 'Stage type must be story, quiz, memory, or mixed' });
+    stage.type = type;
   }
   if (subtitle !== undefined) stage.subtitle = subtitle;
   if (description !== undefined) stage.description = description;
+  if (instructions !== undefined) {
+    if (typeof instructions !== 'string' || instructions.length > 5000) return res.status(400).json({ message: 'Recipient instructions must be 5,000 characters or fewer' });
+    stage.instructions = instructions;
+  }
+  if (completionMessage !== undefined) {
+    if (typeof completionMessage !== 'string' || completionMessage.length > 2000) return res.status(400).json({ message: 'Completion message must be 2,000 characters or fewer' });
+    stage.completionMessage = completionMessage;
+  }
   if (coverImage !== undefined) stage.coverImage = coverImage;
   if (instructionVideo !== undefined) stage.instructionVideo = instructionVideo;
   if (participantRequirement !== undefined) stage.participantRequirement = Math.max(0, Number(participantRequirement) || 0);
@@ -1416,33 +1533,40 @@ app.post('/api/admin/media/confirm', auth('admin'), async (req, res) => {
 
 app.post('/api/admin/qr', auth('admin'), async (req, res) => {
   const token = crypto.randomBytes(32).toString('base64url');
-  const { journeyId, expiresAt, verificationCode } = req.body || {};
-  if (!verificationCode || verificationCode.length < 10) return res.status(400).json({ message: 'A private verification code of at least 10 characters is required' });
+  const { journeyId, expiresAt, verificationCode, label } = req.body || {};
+  if (typeof verificationCode !== 'string' || verificationCode.length < 10) return res.status(400).json({ message: 'A private verification code of at least 10 characters is required' });
+  if (label !== undefined && (typeof label !== 'string' || label.trim().length > 100)) return res.status(400).json({ message: 'Invitation label must be 100 characters or fewer' });
   let expirationDate;
   if (expiresAt) {
     expirationDate = new Date(expiresAt);
     if (Number.isNaN(expirationDate.getTime()) || expirationDate <= new Date()) return res.status(400).json({ message: 'Expiry must be a valid future date' });
   }
-  let invitation;
-  if (!process.env.MONGODB_URI) {
-    invitation = { _id: 'demo-qr', journeyId: journeyId || demo.journey._id, expiresAt };
-  } else {
-    if (!journeyId) return res.status(400).json({ message: 'A journey is required to generate an invitation' });
-    const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
+  let journey;
+  if (process.env.MONGODB_URI) {
+    if (!validObjectId(journeyId)) return res.status(400).json({ message: 'A valid journey ID is required to generate an invitation' });
+    journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
     if (!journey) return res.status(404).json({ message: 'Journey not found' });
     if (journey.status !== 'active') return res.status(409).json({ message: 'Activate the journey before generating an invitation' });
     if (!await Stage.exists({ journey: journey._id, status: 'active' })) return res.status(409).json({ message: 'Publish an available stage before generating an invitation' });
+  }
+  const recipientUrl = `${process.env.CLIENT_ORIGIN || 'http://localhost:5173'}/invite/${token}`;
+  const [svg, png] = await Promise.all([
+    qrcode.toString(recipientUrl, { type: 'svg', width: 480, margin: 2 }),
+    qrcode.toDataURL(recipientUrl, { width: 480, margin: 2 })
+  ]);
+  let invitation;
+  if (!process.env.MONGODB_URI) {
+    invitation = { _id: 'demo-qr', journeyId: journeyId || demo.journey._id, label: label?.trim(), expiresAt };
+  } else {
     invitation = await QRInvitation.create({
-      journey: journeyId,
+      journey: journey._id,
+      label: label?.trim() || undefined,
       tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
       verificationCodeHash: crypto.createHash('sha256').update(verificationCode).digest('hex'),
       expiresAt: expirationDate
     });
   }
-  const recipientUrl = `${process.env.CLIENT_ORIGIN || 'http://localhost:5173'}/invite/${token}`;
-  const svg = await qrcode.toString(recipientUrl, { type: 'svg', width: 480, margin: 2 });
-  const png = await qrcode.toDataURL(recipientUrl, { width: 480, margin: 2 });
-  res.status(201).json({ invitationId: invitation._id, recipientUrl, svg, png, expiresAt: expirationDate || null });
+  res.status(201).json({ invitationId: invitation._id, label: invitation.label || '', recipientUrl, svg, png, expiresAt: expirationDate || null });
 });
 
 app.get('/api/admin/qr', auth('admin'), async (req, res) => {
@@ -1468,13 +1592,31 @@ app.post('/api/invitations/:token/scan', async (req, res) => {
       verifiedAt: { $exists: false }, scanStatus: 'scanned'
     }).sort({ createdAt: -1 });
     if (!pendingSession) {
-      invitation.scans.push({ at: now, device });
-      if (invitation.scans.length > 100) invitation.scans.splice(0, invitation.scans.length - 100);
-      await invitation.save();
-      await JourneySession.create({ journey: invitation.journey._id, qrInvitation: invitation._id, device, scanStatus: 'scanned' });
+      const scanSessionId = new mongoose.Types.ObjectId(
+        crypto.createHash('sha256').update(`${invitation._id}:${device}`).digest('hex').slice(0, 24)
+      );
+      try {
+        await JourneySession.create({
+          _id: scanSessionId,
+          journey: invitation.journey._id, qrInvitation: invitation._id, device,
+          scanStatus: 'scanned'
+        });
+      } catch (error) {
+        if (error.code !== 11000) throw error;
+      }
+    }
+    const scanRecorded = await QRInvitation.updateOne(
+      { _id: invitation._id, 'scans.device': { $ne: device } },
+      { $push: { scans: { $each: [{ at: now, device }], $slice: -100 } } }
+    );
+    if (scanRecorded.modifiedCount) {
       await Notification.create({ user: invitation.journey.admin, title: 'Invitation scanned', message: 'A recipient opened the private journey invitation.', link: '/admin' });
     }
-    return res.json({ requiresVerification: true });
+    return res.json({
+      requiresVerification: true,
+      journeyTitle: invitation.journey.title,
+      recipientName: invitation.journey.recipientName
+    });
   }
   return res.json({ requiresVerification: true });
 });
@@ -1690,14 +1832,23 @@ app.post('/api/recipient/upload/signature', auth('recipient'), async (req, res) 
   if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
     return res.status(503).json({ message: 'Cloudinary credentials are required for uploads' });
   }
-  const access = await getRecipientStage(req.user.id, req.body.stageId, true);
+  const purpose = req.body?.purpose || 'memory';
+  if (!['memory', 'help-attachment'].includes(purpose)) return res.status(400).json({ message: 'Upload purpose is invalid' });
+  const access = await getRecipientStage(req.user.id, req.body.stageId, purpose === 'memory');
   if (access.error) return res.status(403).json({ message: access.error });
+  if (purpose === 'help-attachment' && !['active', 'completed'].includes(access.stage.status)) {
+    return res.status(403).json({ message: 'Help attachments require an available chapter' });
+  }
+  if (req.body.journeyId && String(req.body.journeyId) !== String(access.session.journey)) {
+    return res.status(403).json({ message: 'Journey does not match the recipient invitation' });
+  }
   cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
   const timestamp = Math.round(Date.now() / 1000);
-  const folder = `secret-journey/journey-${access.session.journey}/recipient-${req.user.id}/stage-${access.stage._id}`;
+  const folder = `secret-journey/journey-${access.session.journey}/recipient-${req.user.id}/stage-${access.stage._id}${purpose === 'help-attachment' ? '/help-attachment' : ''}`;
   const publicId = crypto.randomUUID();
-  const signature = cloudinary.utils.api_sign_request({ timestamp, folder, public_id: publicId, type: 'authenticated', allowed_formats: 'jpg,jpeg,png,webp,mp4,mov,webm' }, process.env.CLOUDINARY_API_SECRET);
-  res.json({ timestamp, signature, folder, publicId, cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY, uploadType: 'authenticated' });
+  const allowedFormats = purpose === 'help-attachment' ? 'jpg,jpeg,png,webp' : 'jpg,jpeg,png,webp,mp4,mov,webm';
+  const signature = cloudinary.utils.api_sign_request({ timestamp, folder, public_id: publicId, type: 'authenticated', allowed_formats: allowedFormats }, process.env.CLOUDINARY_API_SECRET);
+  res.json({ timestamp, signature, folder, publicId, allowedFormats, cloudName: process.env.CLOUDINARY_CLOUD_NAME, apiKey: process.env.CLOUDINARY_API_KEY, uploadType: 'authenticated' });
 });
 
 app.post('/api/recipient/letters/:stageId/progress', auth('recipient'), async (req, res) => {
@@ -1822,27 +1973,35 @@ app.post('/api/recipient/participants', auth('recipient'), async (req, res) => {
 
 app.post('/api/recipient/media/confirm', auth('recipient'), async (req, res) => {
   const { journeyId, stageId, publicId, secureUrl, resourceType, title, description, tags } = req.body || {};
+  const purpose = req.body?.purpose || 'memory';
+  if (!['memory', 'help-attachment'].includes(purpose)) return res.status(400).json({ message: 'Upload purpose is invalid' });
   if (!isGeneratedPublicId(publicId) || !secureUrl || !['image', 'video'].includes(resourceType)) {
     return res.status(400).json({ message: 'Verified asset publicId, secureUrl and resourceType are required' });
   }
+  if (purpose === 'help-attachment' && resourceType !== 'image') return res.status(400).json({ message: 'Help attachments must be images' });
   if (!process.env.MONGODB_URI) {
-    return res.status(201).json({ publicId, secureUrl, resourceType, approvalStatus: 'pending' });
+    return res.status(201).json({ publicId, secureUrl, resourceType, purpose, approvalStatus: 'pending' });
   }
-  const access = await getRecipientStage(req.user.id, stageId, true);
+  const access = await getRecipientStage(req.user.id, stageId, purpose === 'memory');
   if (access.error || String(access.session.journey) !== String(journeyId)) return res.status(403).json({ message: access.error || 'Journey does not match the recipient invitation' });
+  if (purpose === 'help-attachment' && !['active', 'completed'].includes(access.stage.status)) {
+    return res.status(403).json({ message: 'Help attachments require an available chapter' });
+  }
   if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
     return res.status(503).json({ message: 'Cloudinary credentials are required to confirm uploads' });
   }
   cloudinary.config({ cloud_name: process.env.CLOUDINARY_CLOUD_NAME, api_key: process.env.CLOUDINARY_API_KEY, api_secret: process.env.CLOUDINARY_API_SECRET });
-  const expectedFolder = `secret-journey/journey-${access.session.journey}/recipient-${req.user.id}/stage-${access.stage._id}`;
+  const expectedFolder = `secret-journey/journey-${access.session.journey}/recipient-${req.user.id}/stage-${access.stage._id}${purpose === 'help-attachment' ? '/help-attachment' : ''}`;
   const cloudAsset = await findVerifiedCloudinaryAsset(publicId, resourceType, expectedFolder);
   if (!cloudAsset) {
     return res.status(403).json({ message: 'Asset does not belong to this recipient session or media type' });
   }
-  if (Number(cloudAsset.bytes) > 100 * 1024 * 1024) return res.status(413).json({ message: 'Media must be 100 MB or smaller' });
+  const maxBytes = purpose === 'help-attachment' ? 10 * 1024 * 1024 : 100 * 1024 * 1024;
+  if (Number(cloudAsset.bytes) > maxBytes) return res.status(413).json({ message: `Media must be ${purpose === 'help-attachment' ? '10' : '100'} MB or smaller` });
   const asset = await MediaAsset.create({
     journey: journeyId, stage: stageId, owner: req.user.id, cloudinaryPublicId: cloudAsset.public_id,
-    format: cloudAsset.format, resourceType, durationSeconds: resourceType === 'video' ? Number(cloudAsset.duration) || undefined : undefined,
+    format: cloudAsset.format, resourceType, purpose,
+    durationSeconds: resourceType === 'video' ? Number(cloudAsset.duration) || undefined : undefined,
     title, description, tags: Array.isArray(tags) ? tags : []
   });
   res.status(201).json(mediaForResponse(asset));
@@ -1909,6 +2068,168 @@ app.get('/api/recipient/submissions', auth('recipient'), async (req, res) => {
   if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
   const submissions = await Submission.find({ journey: session.journey, recipient: req.user.id }).sort({ createdAt: -1 }).populate('stage', 'number title');
   res.json({ submissions });
+});
+
+app.get('/api/recipient/help', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Private help conversations require MongoDB' });
+  const session = await getRecipientJourneySession(req.user.id);
+  if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
+  let conversation = await HelpConversation.findOne({ journey: session.journey, recipient: req.user.id });
+  if (!conversation) return res.json({ conversation: null });
+  await conversation.populate([
+    { path: 'messages.sender', select: 'name role' },
+    { path: 'messages.stage', select: 'number title' },
+    { path: 'messages.attachment' },
+    { path: 'resolvedBy', select: 'name' }
+  ]);
+  res.json({ conversation: helpConversationForResponse(conversation) });
+});
+
+app.post('/api/recipient/help', auth('recipient'), helpMessageRateLimit, async (req, res) => {
+  const body = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  if (!body || body.length > 2000) return res.status(400).json({ message: 'A help message of 1–2000 characters is required' });
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Private help conversations require MongoDB' });
+  const session = await getRecipientJourneySession(req.user.id);
+  if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
+  const journey = await Journey.findById(session.journey).select('admin status');
+  if (!journey || journey.status !== 'active') return res.status(403).json({ message: 'This journey is not currently active' });
+
+  let stage;
+  if (req.body.stageId) {
+    if (!validObjectId(req.body.stageId)) return res.status(400).json({ message: 'Chapter reference is invalid' });
+    stage = await Stage.findOne({ _id: req.body.stageId, journey: journey._id, status: { $in: ['active', 'completed'] } }).select('_id number title');
+    if (!stage) return res.status(400).json({ message: 'That chapter is not available in this journey' });
+  }
+
+  let attachment;
+  if (req.body.attachmentId) {
+    if (!validObjectId(req.body.attachmentId) || !stage) return res.status(400).json({ message: 'A valid chapter is required for an attachment' });
+    attachment = await MediaAsset.findOne({
+      _id: req.body.attachmentId, journey: journey._id, stage: stage._id,
+      owner: req.user.id, purpose: 'help-attachment', resourceType: 'image'
+    }).select('_id');
+    if (!attachment) return res.status(403).json({ message: 'Attachment is not available to this recipient' });
+  }
+
+  const message = {
+    senderRole: 'recipient',
+    sender: req.user.id,
+    body,
+    ...(stage ? { stage: stage._id } : {}),
+    ...(attachment ? { attachment: attachment._id } : {})
+  };
+  let conversation;
+  try {
+    conversation = await HelpConversation.findOneAndUpdate(
+      { journey: journey._id, recipient: req.user.id },
+      { $set: { status: 'open' }, $unset: { resolvedAt: 1, resolvedBy: 1 }, $push: { messages: message } },
+      { upsert: true, returnDocument: 'after', runValidators: true, setDefaultsOnInsert: true }
+    );
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+    conversation = await HelpConversation.findOneAndUpdate(
+      { journey: journey._id, recipient: req.user.id },
+      { $set: { status: 'open' }, $unset: { resolvedAt: 1, resolvedBy: 1 }, $push: { messages: message } },
+      { returnDocument: 'after', runValidators: true }
+    );
+  }
+  await Notification.create({
+    user: journey.admin,
+    title: 'A recipient asked for help',
+    message: stage ? `${req.user.name} needs help with chapter ${stage.number}.` : `${req.user.name} sent a private help message.`,
+    stage: stage?._id,
+    link: '/admin#help-requests'
+  });
+  await conversation.populate([
+    { path: 'messages.sender', select: 'name role' },
+    { path: 'messages.stage', select: 'number title' },
+    { path: 'messages.attachment' },
+    { path: 'resolvedBy', select: 'name' }
+  ]);
+  res.status(201).json({ conversation: helpConversationForResponse(conversation) });
+});
+
+app.get('/api/admin/help', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Private help conversations require MongoDB' });
+  const journeys = await Journey.find({ admin: req.user.id }).select('_id');
+  const conversations = await HelpConversation.find({ journey: { $in: journeys.map(journey => journey._id) } })
+    .sort({ updatedAt: -1 })
+    .populate('journey', 'title')
+    .populate('recipient', 'name email')
+    .populate('messages.sender', 'name role')
+    .populate('messages.stage', 'number title')
+    .populate('messages.attachment')
+    .populate('resolvedBy', 'name');
+  res.json({ conversations: conversations.map(conversation => helpConversationForResponse(conversation, true)) });
+});
+
+app.post('/api/admin/help/:conversationId/messages', auth('admin'), helpMessageRateLimit, async (req, res) => {
+  const body = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  if (!body || body.length > 2000) return res.status(400).json({ message: 'A reply of 1–2000 characters is required' });
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Private help conversations require MongoDB' });
+  if (!validObjectId(req.params.conversationId)) return res.status(400).json({ message: 'Help conversation ID is invalid' });
+  const conversation = await HelpConversation.findById(req.params.conversationId);
+  if (!conversation) return res.status(404).json({ message: 'Help conversation not found' });
+  const journey = await Journey.findOne({ _id: conversation.journey, admin: req.user.id }).select('title');
+  if (!journey) return res.status(404).json({ message: 'Help conversation not found' });
+  let stage;
+  if (req.body.stageId) {
+    if (!validObjectId(req.body.stageId)) return res.status(400).json({ message: 'Chapter reference is invalid' });
+    stage = await Stage.findOne({ _id: req.body.stageId, journey: conversation.journey }).select('_id');
+    if (!stage) return res.status(400).json({ message: 'That chapter is not part of this journey' });
+  }
+  conversation.messages.push({
+    senderRole: 'admin',
+    sender: req.user.id,
+    body,
+    ...(stage ? { stage: stage._id } : {})
+  });
+  conversation.status = 'open';
+  conversation.resolvedAt = undefined;
+  conversation.resolvedBy = undefined;
+  await conversation.save();
+  await Notification.create({
+    user: conversation.recipient,
+    title: 'Your creator replied',
+    message: 'There is a new reply in your private help conversation.',
+    link: '/recipient#help-request'
+  });
+  await conversation.populate([
+    { path: 'messages.sender', select: 'name role' },
+    { path: 'messages.stage', select: 'number title' },
+    { path: 'messages.attachment' },
+    { path: 'resolvedBy', select: 'name' }
+  ]);
+  res.json({ conversation: helpConversationForResponse(conversation) });
+});
+
+app.post('/api/admin/help/:conversationId/resolve', auth('admin'), async (req, res) => {
+  if (!validObjectId(req.params.conversationId)) return res.status(400).json({ message: 'Help conversation ID is invalid' });
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Private help conversations require MongoDB' });
+  const conversation = await HelpConversation.findById(req.params.conversationId);
+  if (!conversation) return res.status(404).json({ message: 'Help conversation not found' });
+  const journey = await Journey.findOne({ _id: conversation.journey, admin: req.user.id }).select('_id');
+  if (!journey) return res.status(404).json({ message: 'Help conversation not found' });
+  const changed = conversation.status !== 'resolved';
+  conversation.status = 'resolved';
+  conversation.resolvedAt = new Date();
+  conversation.resolvedBy = req.user.id;
+  await conversation.save();
+  if (changed) {
+    await Notification.create({
+      user: conversation.recipient,
+      title: 'Your help request was resolved',
+      message: 'Your creator marked the private help conversation as resolved.',
+      link: '/recipient#help-request'
+    });
+  }
+  await conversation.populate([
+    { path: 'messages.sender', select: 'name role' },
+    { path: 'messages.stage', select: 'number title' },
+    { path: 'messages.attachment' },
+    { path: 'resolvedBy', select: 'name' }
+  ]);
+  res.json({ conversation: helpConversationForResponse(conversation) });
 });
 
 app.get('/api/admin/submissions', auth('admin'), async (_req, res) => {

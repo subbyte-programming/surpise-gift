@@ -18,12 +18,13 @@ The Express API is mounted under `/api`. Local development serves it on port 500
 
 - `POST /api/invitations/:token/scan` - record an invitation scan without disclosing recipient or journey details.
 - `POST /api/invitations/:token/verify` - verify the email and private code, claim the invitation, and establish a recipient session.
+- `GET /api/invitations/:token/preview` - validate a live invitation without recording a scan or creating a recipient session; returns invitation-page details only.
 
 ## Admin routes
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/admin/dashboard` | Dashboard totals and the admin's journeys. |
+| `GET` | `/api/admin/dashboard` | Dashboard totals and the admin's journeys; pass `?journeyId=<id>` to select an owned journey (400 for an invalid ID, 404 if it is not owned). |
 | `GET` | `/api/admin/journey` | List the admin's journeys. |
 | `POST` | `/api/admin/journey` | Create a journey. |
 | `PATCH` | `/api/admin/journey/:journeyId` | Update journey settings and content. |
@@ -41,6 +42,9 @@ The Express API is mounted under `/api`. Local development serves it on port 500
 | `POST` | `/api/admin/upload/signature` | Authorize and sign an admin media upload. |
 | `POST` | `/api/admin/media/confirm` | Confirm a Cloudinary upload and save its metadata. |
 | `GET` | `/api/admin/recipients` | List recipients associated with the admin's journeys. |
+| `GET` | `/api/admin/help` | List private help conversations for the admin's journeys. |
+| `POST` | `/api/admin/help/:conversationId/messages` | Send a private reply to an owned help conversation. |
+| `POST` | `/api/admin/help/:conversationId/resolve` | Mark an owned help conversation resolved. |
 | `GET` | `/api/admin/media` | List media for the admin's journeys. |
 | `GET` | `/api/admin/media/:mediaId/download` | Download approved media after checking admin ownership. |
 | `PATCH` | `/api/admin/media/:mediaId/download` | Set whether a recipient may download an approved asset. |
@@ -80,8 +84,10 @@ The Express API is mounted under `/api`. Local development serves it on port 500
 | `POST` | `/api/recipient/letters/:stageId/progress` | Record reading progress. |
 | `POST` | `/api/recipient/stages/:stageId/submit` | Submit required stage media for review. |
 | `POST` | `/api/recipient/upload/signature` | Authorize and sign a recipient media upload. |
-| `POST` | `/api/recipient/media/confirm` | Confirm an uploaded media asset. |
+| `POST` | `/api/recipient/media/confirm` | Confirm an uploaded media asset; help attachments are private images limited to 10 MB. |
 | `POST` | `/api/recipient/participants` | Add a consenting family participant. |
+| `GET` | `/api/recipient/help` | Load this recipient's private help conversation. |
+| `POST` | `/api/recipient/help` | Send a private help message with an optional owned image attachment. |
 | `GET` | `/api/recipient/gallery` | Load approved recipient memories, intended letter assets, and published final video. |
 | `GET` | `/api/recipient/media/:mediaId/download` | Download an approved asset only when the admin enabled downloads. |
 | `GET` | `/api/recipient/submissions` | Load the recipient's submission history. |
@@ -103,4 +109,4 @@ The API returns JSON unless the QR creation response includes its generated SVG 
 
 The final-film manifest is not itself a film. Rendering is performed locally with `server/scripts/render-final-film.js`; the admin then uploads the MP4 through the signed private-media flow and publishes it. The publish endpoint validates stage completion, media ownership/type/approval, and video duration before making it available to the recipient.
 
-Request validation failures return an appropriate 4xx response with a message. Provider/configuration failures are not represented as successful uploads. See [DEPLOYMENT.md](./DEPLOYMENT.md) for environment and provider setup.
+Request validation failures return an appropriate 4xx response with a message. Provider/configuration failures are not represented as successful uploads. Private help messages are limited to the verified recipient and the admin who owns the associated journey; messages can be replied to and resolved. See [DEPLOYMENT.md](./DEPLOYMENT.md) for environment and provider setup.

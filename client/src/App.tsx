@@ -10,9 +10,9 @@ import Elias from './components/ui/elias-author-hero'
 import type { EliasBook, EliasLetter } from './components/ui/elias-author-hero'
 
 type User = { id: string; name: string; email: string; role: 'admin' | 'recipient' }
-type Stage = { _id: string; number: number; title: string; subtitle?: string; description?: string; status: string; participantRequirement?: number; requiredUploads?: number; letter?: { heading?: string; paragraphs?: string[]; requiredReadingSeconds?: number; imageUrl?: string; imageMediaId?: string }; quiz?: { questions?: any[]; passingMarks?: number; maxAttempts?: number }; instructionVideo?: string; instructionVideoUrl?: string; instructionMediaId?: string; coverMediaId?: string; coverImageUrl?: string; flyerMediaId?: string; flyerUrl?: string; letterProgress?: { markedRead?: boolean }; approvedParticipants?: number; latestAttempt?: { passed?: boolean; earnedMarks?: number; totalMarks?: number; reviewStatus?: string }; latestSubmission?: { status?: string } }
+type Stage = { _id: string; number: number; title: string; type?: 'story' | 'quiz' | 'memory' | 'mixed'; subtitle?: string; description?: string; instructions?: string; completionMessage?: string; status: string; participantRequirement?: number; requiredUploads?: number; letter?: { heading?: string; paragraphs?: string[]; requiredReadingSeconds?: number; imageUrl?: string; imageMediaId?: string }; quiz?: { questions?: any[]; passingMarks?: number; maxAttempts?: number }; instructionVideo?: string; instructionVideoUrl?: string; instructionMediaId?: string; coverMediaId?: string; coverImageUrl?: string; flyerMediaId?: string; flyerUrl?: string; letterProgress?: { markedRead?: boolean }; approvedParticipants?: number; latestAttempt?: { passed?: boolean; earnedMarks?: number; totalMarks?: number; reviewStatus?: string }; latestSubmission?: { status?: string } }
 type MediaAsset = { _id: string; title?: string; description?: string; tags?: string[]; secureUrl: string; resourceType: 'image' | 'video'; approvalStatus?: string; purpose?: string; durationSeconds?: number; createdAt?: string; downloadAllowed?: boolean; stage?: { _id?: string; number?: number; title?: string } }
-type UploadPurpose = 'memory' | 'instruction' | 'letter' | 'cover' | 'flyer' | 'welcome' | 'final-film'
+type UploadPurpose = 'memory' | 'instruction' | 'letter' | 'cover' | 'flyer' | 'welcome' | 'final-film' | 'help-attachment'
 
 function setSession(user: User) {
   localStorage.removeItem('sj_token')
@@ -21,6 +21,14 @@ function setSession(user: User) {
 
 function getSession(): User | null {
   try { return JSON.parse(localStorage.getItem('sj_user') || 'null') } catch { return null }
+}
+
+function operationFailure(error: any, operation: string, retryGuidance: string) {
+  const reason = error.response?.data?.message
+  if (reason) return `${operation} failed: ${reason} ${retryGuidance}`
+  if (error.isAxiosError && !error.response) return `${operation} failed because the backend could not be reached. ${retryGuidance}`
+  if (error.response) return `${operation} failed with HTTP ${error.response.status}. ${retryGuidance}`
+  return `${operation} failed: ${error.message || 'The form data is invalid.'} ${retryGuidance}`
 }
 
 function uploadToCloudinary(file: File, stageId: string, journeyId: string, onProgress: (progress: number) => void, onRequest: (xhr: XMLHttpRequest) => void, audience: 'admin' | 'recipient' = 'recipient', purpose: UploadPurpose = 'memory') {
@@ -349,27 +357,39 @@ function SetupAdmin() {
 
 function Invite() {
   const { token } = useParams()
+  const readOnlyPreview = new URLSearchParams(window.location.search).get('preview') === '1'
   const [email, setEmail] = useState('')
   const [invitationCode, setInvitationCode] = useState('')
   const [recipientPassword, setRecipientPassword] = useState('')
   const [step, setStep] = useState<'scan' | 'verify' | 'opened'>('scan')
   const [scanError, setScanError] = useState('')
+  const [verificationError, setVerificationError] = useState('')
   const [invitation, setInvitation] = useState<{ journeyTitle?: string; recipientName?: string } | null>(null)
   const [scanComplete, setScanComplete] = useState(token === 'demo')
   const navigate = useNavigate()
   useEffect(() => {
     if (!token || token.length < 43) return
-    api.post(`/invitations/${token}/scan`)
+    const request = readOnlyPreview
+      ? api.get(`/invitations/${token}/preview`)
+      : api.post(`/invitations/${token}/scan`)
+    request
       .then(({ data }) => { setInvitation(data); setScanComplete(true) })
       .catch((error: any) => setScanError(error.response?.data?.message || 'This invitation could not be verified'))
-  }, [token])
+  }, [token, readOnlyPreview])
   async function verify(e: React.FormEvent) {
     e.preventDefault()
+    if (readOnlyPreview) {
+      setVerificationError('This is a read-only preview. It cannot verify or claim an invitation.')
+      return
+    }
+    setVerificationError('')
     try {
       const { data } = await api.post(`/invitations/${token || 'demo'}/verify`, { email, invitationCode, password: recipientPassword })
       setSession(data.user)
       setStep('opened')
-    } catch (error: any) { alert(error.response?.data?.message || 'Verification failed') }
+    } catch (error: any) {
+      setVerificationError(operationFailure(error, 'Invitation verification', 'Check the email and private code, then correct them before retrying.'))
+    }
   }
   if (step === 'opened') return (
     <main className="invite-page"><motion.div className="envelope" initial={{ scale: 0.8, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}>
@@ -380,9 +400,11 @@ function Invite() {
     <main className="invite-page">
       <AnimatePresence mode="wait">
         {step === 'scan' ? <motion.section className="invite-card" key="scan" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-          <span className="seal"><Sparkles size={24} /></span><span className="eyebrow">YOU HAVE BEEN INVITED</span><h1>{invitation?.recipientName ? `For ${invitation.recipientName}` : 'A secret is waiting to unfold.'}</h1><p>{invitation?.journeyTitle || 'Someone prepared a journey and chose you to experience it.'}</p>{scanError && <p className="error">{scanError}</p>}<button className="gold-button" disabled={!scanComplete} onClick={() => setStep('verify')}>{scanComplete ? 'Continue' : 'Checking invitation…'} <ArrowRight size={18} /></button>
+          <span className="seal"><Sparkles size={24} /></span><span className="eyebrow">{readOnlyPreview ? 'READ-ONLY LINK PREVIEW' : 'YOU HAVE BEEN INVITED'}</span><h1>{invitation?.recipientName ? `For ${invitation.recipientName}` : 'A secret is waiting to unfold.'}</h1><p>{invitation?.journeyTitle || 'Someone prepared a journey and chose you to experience it.'}</p>{readOnlyPreview && <p className="preview-mode-banner">PREVIEW MODE · No scan or claim will be recorded.</p>}{scanError && <p className="error" role="alert">{scanError}</p>}<button className="gold-button" disabled={!scanComplete} onClick={() => setStep('verify')}>{scanComplete ? readOnlyPreview ? 'Preview verification step' : 'Continue' : 'Checking invitation…'} <ArrowRight size={18} /></button>
+        </motion.section> : readOnlyPreview ? <motion.section className="invite-card" key="readonly" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }}>
+          <span className="eyebrow">PREVIEW MODE</span><h2>Verification step</h2><p>This is the live invitation page in read-only preview mode. No code can be submitted here, and this visit did not record a scan or claim.</p><button className="small-button" onClick={() => setStep('scan')}>Back to invitation</button>
         </motion.section> : <motion.form className="invite-card" key="verify" onSubmit={verify} initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }}>
-          <LockKeyhole /><span className="eyebrow">PRIVATE VERIFICATION</span><h2>Confirm your invitation</h2><p>Enter your email, private code, and create a password for future sign-ins.</p><input type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="Your email address" required /><input type="password" value={invitationCode} onChange={e => setInvitationCode(e.target.value)} placeholder="Private invitation code" required /><input type="password" value={recipientPassword} onChange={e => setRecipientPassword(e.target.value)} placeholder="Create password (12+ characters)" minLength={12} maxLength={72} required /><button className="gold-button full" type="submit">Verify invitation <ArrowRight size={18} /></button><Link className="setup-link" to="/login">Already claimed it? Sign in</Link>
+          <LockKeyhole /><span className="eyebrow">PRIVATE VERIFICATION</span><h2>Confirm your invitation</h2><p>Enter your email, private code, and create a password for future sign-ins.</p><input type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="Your email address" required /><input type="password" value={invitationCode} onChange={e => setInvitationCode(e.target.value)} placeholder="Private invitation code" required /><input type="password" value={recipientPassword} onChange={e => setRecipientPassword(e.target.value)} placeholder="Create password (12+ characters)" minLength={12} maxLength={72} required />{verificationError && <p className="error" role="alert">{verificationError}</p>}<button className="gold-button full" type="submit">Verify invitation <ArrowRight size={18} /></button><Link className="setup-link" to="/login">Already claimed it? Sign in</Link>
         </motion.form>}
       </AnimatePresence>
     </main>
@@ -437,9 +459,11 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
         <a className={activeSection === 'final-film' ? 'active' : ''} href="#final-film" onClick={event => navigateSection(event, 'final-film')}><span>09</span> Final memory studio</a>
         <a className={activeSection === 'gift-map' ? 'active' : ''} href="#gift-map" onClick={event => navigateSection(event, 'gift-map')}><span>10</span> The Secret Gift Map</a>
         <a className={activeSection === 'settings' ? 'active' : ''} href="#settings" onClick={event => navigateSection(event, 'settings')}><span>11</span> Settings</a>
-        <button className={`sidebar-nav-button ${notificationsOpen ? 'active' : ''}`} aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { setMenu(false); setProfileOpen(false); setNotificationsOpen(true); void loadNotifications() }}><span>12</span> Notifications</button>
+        <Link className={window.location.pathname === '/admin/preview' ? 'active' : ''} to="/admin/preview" onClick={() => setMenu(false)}><span>12</span> Surprise Experience</Link>
+        <button className={`sidebar-nav-button ${notificationsOpen ? 'active' : ''}`} aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { setMenu(false); setProfileOpen(false); setNotificationsOpen(true); void loadNotifications() }}><span>13</span> Notifications</button>
+        <a className={activeSection === 'help-requests' ? 'active' : ''} href="#help-requests" onClick={event => navigateSection(event, 'help-requests')}><span>14</span> Help requests</a>
       </> : <>
-        <Link to="/recipient" onClick={() => setMenu(false)}><span>01</span> My Journey</Link><a href="#journey-progress" onClick={event => { setMenu(false); scrollToHash(event, 'journey-progress') }}><span>02</span> Chapters</a><a href="#gift-hunt" onClick={event => { setMenu(false); scrollToHash(event, 'gift-hunt') }}><span>03</span> Gift Hunt</a><a href="#gallery" onClick={event => { setMenu(false); scrollToHash(event, 'gallery') }}><span>04</span> Memories</a>
+        <Link to="/recipient" onClick={() => setMenu(false)}><span>01</span> My Journey</Link><a href="#journey-progress" onClick={event => { setMenu(false); scrollToHash(event, 'journey-progress') }}><span>02</span> Chapters</a><a href="#gift-hunt" onClick={event => { setMenu(false); scrollToHash(event, 'gift-hunt') }}><span>03</span> Gift Hunt</a><a href="#gallery" onClick={event => { setMenu(false); scrollToHash(event, 'gallery') }}><span>04</span> Memories</a><Link to="/recipient#help-request" onClick={() => setMenu(false)}><span>05</span> I Need a Little Help</Link>
       </>}</nav>
       <button className="profile" aria-expanded={profileOpen} aria-controls="profile-details" onClick={() => { setProfileOpen(open => !open); setNotificationsOpen(false) }}><span className="avatar">{user.name[0]}</span><span><b>{user.name}</b><small>{user.role} · Profile</small></span><ChevronDown className={profileOpen ? 'rotated' : ''} size={16} /></button>
       {profileOpen && <section className="profile-details" id="profile-details" aria-label="Profile details">
@@ -605,7 +629,10 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
     <section className="stage-dialog">
       <button className="dialog-close" onClick={onClose} aria-label="Close">×</button>
       <span className="eyebrow">CHAPTER {String(stage.number).padStart(2, '0')}</span>
-      <h2>{stage.title}</h2><p className="stage-intro">{stage.description || stage.subtitle}</p>
+      <h2>{stage.title}</h2>
+      {stage.subtitle && <p className="stage-subtitle">{stage.subtitle}</p>}
+      {stage.description && <p className="stage-intro">{stage.description}</p>}
+      {stage.instructions && <section className="stage-instructions"><b>Your next little step</b><p>{stage.instructions}</p></section>}
       {error && <p className="error stage-error" role="alert">{error}</p>}
       {stage.instructionVideoUrl && <div className="instruction-video"><video src={stage.instructionVideoUrl} controls playsInline controlsList="nodownload" /><span><Play size={14} /> Chapter instructions</span></div>}
       {stage.flyerUrl && <img className="chapter-flyer" src={stage.flyerUrl} alt={`${stage.title} flyer`} />}
@@ -613,6 +640,7 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
         <button className="letter-toggle" onClick={() => setLetterOpen(!letterOpen)}><span><span className="wax-small">✦</span><b>{letter.heading || 'A letter for you'}</b><small>{letterRead ? 'Marked as read' : 'A private note from the creator'}</small></span><ChevronDown className={letterOpen ? 'rotated' : ''} /></button>
         {letterOpen && <>{letter.imageUrl && <img className="letter-illustration" src={letter.imageUrl} alt="Letter illustration" />}<div className="letter-scroll" ref={scrollRef} onScroll={recordScroll}><div className="letter-paper">{(letter.paragraphs || []).map((paragraph: string, index: number) => <p key={index}>{paragraph}</p>)}</div></div><div className="reading-footer"><span>{Math.min(100, Math.round(readSeconds / requiredSeconds * 100))}% reading time · {scrollProgress}% scroll</span><button className="small-button" disabled={letterRead || readSeconds < requiredSeconds || scrollProgress < 90} onClick={markLetterRead}>{letterRead ? 'Letter read ✓' : 'I have read this letter'}</button></div></>}
       </section>}
+      {hasLetter && <Link className="small-button letter-reader-link" to={`/recipient/letter/${initialStage._id}`}>Read Your Secret Letter</Link>}
       {stage.quiz?.questions?.length > 0 && <section className="quiz-area">
         <div className="panel-heading"><div><span>REFLECTION</span><h2>Chapter quiz</h2></div><button className="small-button" disabled={completed || (!letterRead && hasLetter) || detail?.latestAttempt?.passed} onClick={openQuiz}>{detail?.latestAttempt?.passed ? 'Passed ✓' : 'Begin quiz'}</button></div>
         {quiz && !quizResult && <form onSubmit={submitQuiz}>{quiz.questions.map((question: any, index: number) => <fieldset className="quiz-question" key={question.id}><legend>{index + 1}. {question.prompt} <small>({question.marks} mark{question.marks === 1 ? '' : 's'})</small></legend>{question.type === 'short_answer' ? <textarea value={answers[question.id] || ''} onChange={event => setAnswers(current => ({ ...current, [question.id]: event.target.value }))} required /> : (question.options || []).map((option: string) => <label className="quiz-option" key={option}><input type="radio" name={question.id} value={option} checked={answers[question.id] === option} onChange={event => setAnswers(current => ({ ...current, [question.id]: event.target.value }))} required />{option}</label>)}</fieldset>)}<p className="quiz-attempts">{quiz.attemptsRemaining} attempt(s) remaining. Short answers are reviewed by the creator.</p><button className="gold-button" type="submit" disabled={busy}>Submit answers</button></form>}
@@ -629,7 +657,8 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
       {uploads.length > 0 && <div className="uploaded-list">{uploads.map(asset => <span key={asset._id}>{asset.resourceType === 'video' ? <Film size={14} /> : <Image size={14} />}{asset.title || 'Memory'} <small>{asset.approvalStatus || 'pending review'}</small></span>)}</div>}
       {rejectionReason && <div className="rejection-note"><b>Your moment deserves another try.</b><p>{rejectionReason}</p></div>}
       {detail?.latestSubmission && <p className="submission-status">Latest submission: <b>{detail.latestSubmission.status}</b></p>}
-      <div className="stage-actions">{completed ? <small>This chapter has been approved and completed.</small> : canSubmit ? <button className="gold-button" disabled={busy} onClick={submitStage}>{busy ? 'Working…' : 'Submit chapter for review'} <ArrowRight size={17} /></button> : <small>{detail?.latestSubmission?.status === 'submitted' || detail?.latestSubmission?.status === 'pending_review' ? 'Your chapter is waiting for the creator’s review.' : 'Complete this chapter’s requirements to submit it.'}</small>}</div>
+      {completed && stage.completionMessage && <p className="completed-note">{stage.completionMessage}</p>}
+      <div className="stage-actions">{completed ? <><small>This chapter has been approved and completed.</small><Link className="gold-button" to="/recipient">Continue Your Journey <ArrowRight size={17} /></Link></> : canSubmit ? <button className="gold-button" disabled={busy} onClick={submitStage}>{busy ? 'Working…' : 'Submit chapter for review'} <ArrowRight size={17} /></button> : <small>{detail?.latestSubmission?.status === 'submitted' || detail?.latestSubmission?.status === 'pending_review' ? 'Your chapter is waiting for the creator’s review.' : 'Complete this chapter’s requirements to submit it.'}</small>}</div>
     </section>
   </div>
 }
@@ -645,14 +674,93 @@ function AdminSectionPlaceholder({ id, title, description }: { id: string; title
   </section>
 }
 
+function generateStrongPrivateCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const randomValues = new Uint8Array(32)
+  globalThis.crypto.getRandomValues(randomValues)
+  return Array.from(randomValues, value => alphabet[value & 31]).join('')
+}
+
+function escapeXml(value: string) {
+  return value.replace(/[&<>"']/g, character => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&apos;'
+  })[character] || character)
+}
+
+function createInvitationCardSvg({ recipientName, headline, message, printedDate, qrPng }: {
+  recipientName: string
+  headline: string
+  message: string
+  printedDate: string
+  qrPng: string
+}) {
+  const safeName = escapeXml(recipientName)
+  const safeHeadline = escapeXml(headline)
+  const safeMessage = escapeXml(message)
+  const safeDate = escapeXml(printedDate)
+  const safeQr = escapeXml(qrPng)
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600">
+    <rect width="1200" height="600" rx="34" fill="#fbf8f0"/>
+    <rect x="14" y="14" width="1172" height="572" rx="27" fill="none" stroke="#d7c49b" stroke-width="2"/>
+    <path d="M840 18 C772 124 889 190 823 291 C778 363 874 443 828 582" fill="none" stroke="#c3a36a" stroke-width="3"/>
+    <g fill="none" stroke="#bca477" stroke-width="2" opacity=".8">
+      <path d="M42 526 C102 458 96 367 145 298 C177 252 200 209 206 151"/>
+      <path d="M97 416 C61 385 56 356 64 335 C94 343 113 368 115 393"/>
+      <path d="M125 356 C163 334 178 306 174 282 C144 287 123 310 118 337"/>
+      <path d="M155 285 C123 257 119 231 130 210 C157 225 173 249 169 274"/>
+      <path d="M177 222 C208 201 219 176 211 154 C184 166 171 189 169 213"/>
+      <path d="M82 454 C49 449 30 429 30 408 C56 409 78 425 90 445"/>
+      <path d="M51 485 C25 483 9 470 7 452 C29 452 46 463 58 478"/>
+      <path d="M198 178 C220 149 224 121 213 102 C190 119 183 146 190 168"/>
+      <circle cx="206" cy="112" r="25"/><circle cx="185" cy="128" r="22"/><circle cx="221" cy="137" r="20"/>
+      <circle cx="206" cy="129" r="7" fill="#c6a86f"/>
+      <path d="M260 180 C245 170 244 150 259 144 C273 140 279 156 260 180Z"/>
+      <path d="M275 193 C289 180 309 182 311 197 C313 212 294 216 275 193Z"/>
+      <path d="M240 213 C232 196 240 180 255 183 C269 187 263 205 240 213Z"/>
+      <path d="M250 232 C269 228 282 240 275 253 C267 265 251 252 250 232Z"/>
+      <circle cx="258" cy="207" r="6" fill="#c6a86f"/>
+    </g>
+    <text x="535" y="205" text-anchor="middle" fill="#9a7a4e" font-family="Georgia,serif" font-size="61" font-style="italic">${safeName}</text>
+    <text x="535" y="255" text-anchor="middle" fill="#897452" font-family="Georgia,serif" font-size="24">&amp;</text>
+    <text x="535" y="315" text-anchor="middle" fill="#796748" font-family="Georgia,serif" font-size="28">${safeHeadline}</text>
+    ${safeMessage ? `<text x="535" y="359" text-anchor="middle" fill="#8a806e" font-family="Georgia,serif" font-size="17">${safeMessage}</text>` : ''}
+    <path d="M400 405 H475 M595 405 H670" stroke="#c6aa75" stroke-width="1"/>
+    <text x="535" y="411" text-anchor="middle" fill="#9a8055" font-family="Georgia,serif" font-size="16" letter-spacing="5">${safeDate}</text>
+    <path d="M505 451 C517 435 535 445 535 458 C535 445 553 435 565 451 C578 468 553 483 535 496 C517 483 492 468 505 451Z" fill="none" stroke="#b59862" stroke-width="2"/>
+    <path d="M963 162 C975 148 991 157 991 169 C991 157 1007 148 1019 162 C1032 178 1008 193 991 205 C974 193 950 178 963 162Z" fill="none" stroke="#b59862" stroke-width="2"/>
+    <rect x="920" y="225" width="210" height="210" rx="8" fill="#fff" stroke="#bca477" stroke-width="2"/>
+    <image href="${safeQr}" x="930" y="235" width="190" height="190" preserveAspectRatio="xMidYMid meet"/>
+    <path d="M960 474 C988 490 1018 490 1046 474" fill="none" stroke="#bca477" stroke-width="2"/>
+    <text x="1003" y="519" text-anchor="middle" fill="#8a7651" font-family="Georgia,serif" font-size="16">A little surprise awaits</text>
+  </svg>`
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+}
+
 function Admin() {
   const [data, setData] = useState<any>(null)
-  const [qr, setQr] = useState<{ recipientUrl: string; svg: string; png: string; invitationId: string; expiresAt?: string | null } | null>(null)
+  const [selectedJourneyId, setSelectedJourneyId] = useState('')
+  const [qr, setQr] = useState<{ label: string; recipientUrl: string; svg: string; png: string; cardSvg: string; invitationId: string; expiresAt?: string | null } | null>(null)
+  const [qrFormOpen, setQrFormOpen] = useState(false)
+  const [qrLabel, setQrLabel] = useState('')
+  const [qrRecipientName, setQrRecipientName] = useState('')
+  const [qrHeadline, setQrHeadline] = useState('')
+  const [qrMessage, setQrMessage] = useState('')
+  const [qrPrintedDate, setQrPrintedDate] = useState('')
+  const [verificationCode, setVerificationCode] = useState('')
+  const [showVerificationCode, setShowVerificationCode] = useState(false)
+  const [qrExpiry, setQrExpiry] = useState('')
+  const [qrError, setQrError] = useState('')
+  const [creatingQR, setCreatingQR] = useState(false)
   const [dialog, setDialog] = useState<'journey' | 'editJourney' | 'stage' | 'editStage' | null>(null)
   const [editingStage, setEditingStage] = useState<Stage | null>(null)
   const [previewStage, setPreviewStage] = useState<Stage | null>(null)
   const [message, setMessage] = useState('')
   const [submissions, setSubmissions] = useState<any[]>([])
+  const [helpConversations, setHelpConversations] = useState<any[]>([])
   const [participantEntries, setParticipantEntries] = useState<any[]>([])
   const [quizAttempts, setQuizAttempts] = useState<any[]>([])
   const [invitations, setInvitations] = useState<any[]>([])
@@ -676,13 +784,13 @@ function Admin() {
   const pendingSectionRef = useRef(window.location.hash.slice(1))
   const initialSectionHandledRef = useRef(false)
   const refresh = useCallback(async () => {
-    const response = await api.get('/admin/dashboard')
+    const response = await api.get('/admin/dashboard', selectedJourneyId ? { params: { journeyId: selectedJourneyId } } : undefined)
     setData(response.data)
     if (response.data.journey?._id) {
-      const [submissionResponse, participantResponse, quizResponse, qrResponse, filmResponse, recipientResponse, mediaResponse] = await Promise.all([
+      const [submissionResponse, participantResponse, quizResponse, qrResponse, filmResponse, recipientResponse, mediaResponse, helpResponse] = await Promise.all([
         api.get('/admin/submissions'), api.get('/admin/participants'), api.get('/admin/quiz-attempts'),
         api.get('/admin/qr'), api.get(`/admin/final-film/${response.data.journey._id}`),
-        api.get('/admin/recipients'), api.get('/admin/media')
+        api.get('/admin/recipients'), api.get('/admin/media'), api.get('/admin/help')
       ])
       setSubmissions(submissionResponse.data.submissions || [])
       setParticipantEntries(participantResponse.data.participants || [])
@@ -690,6 +798,7 @@ function Admin() {
       setInvitations(qrResponse.data.invitations || [])
       setRecipients(recipientResponse.data.recipients || [])
       setMedia(mediaResponse.data.media || [])
+      setHelpConversations(helpResponse.data.conversations || [])
       setApprovedMedia(filmResponse.data.approvedMedia || [])
       const saved = filmResponse.data.film || null
       setSavedFilm(saved)
@@ -702,9 +811,9 @@ function Admin() {
       setFilmTransitions(Object.fromEntries((saved?.timeline || []).map((item: any) => [String(item.mediaAsset?._id || item.mediaAsset), item.transition || 'fade'])))
       setFinalVideoAsset(filmResponse.data.renderedMedia || null)
     } else {
-      setSubmissions([]); setParticipantEntries([]); setQuizAttempts([]); setInvitations([]); setRecipients([]); setMedia([]); setApprovedMedia([]); setSavedFilm(null); setFilmIds([]); setFinalVideoAsset(null)
+      setSubmissions([]); setParticipantEntries([]); setQuizAttempts([]); setInvitations([]); setRecipients([]); setMedia([]); setHelpConversations([]); setApprovedMedia([]); setSavedFilm(null); setFilmIds([]); setFinalVideoAsset(null)
     }
-  }, [])
+  }, [selectedJourneyId])
   useEffect(() => {
     refresh().catch((error: any) => {
       setData(null)
@@ -723,7 +832,8 @@ function Admin() {
     e.preventDefault()
     const form = new FormData(e.currentTarget)
     try {
-      await api.post('/admin/journey', { title: form.get('title'), recipientName: form.get('recipientName'), recipientEmail: form.get('recipientEmail') })
+      const response = await api.post('/admin/journey', { title: form.get('title'), recipientName: form.get('recipientName'), recipientEmail: form.get('recipientEmail') })
+      setSelectedJourneyId(String(response.data._id))
       setDialog(null)
       setMessage('Journey created.')
       await refresh()
@@ -749,15 +859,22 @@ function Admin() {
     const form = new FormData(e.currentTarget)
     try {
       const content = contentFromForm(form)
-      await api.post('/admin/stages', {
-        journeyId: data?.journey?._id, title: form.get('title'), subtitle: form.get('subtitle'),
-        description: form.get('description'), participantRequirement: Number(form.get('participantRequirement')) || 0,
+      const { data: createdStage } = await api.post('/admin/stages', {
+        journeyId: data?.journey?._id, title: form.get('title'), type: form.get('type'), subtitle: form.get('subtitle'),
+        description: form.get('description'), instructions: form.get('instructions'), completionMessage: form.get('completionMessage'),
+        participantRequirement: Number(form.get('participantRequirement')) || 0,
         requiredUploads: content.requiredUploads, letter: content.letter, quiz: content.quiz, status: form.get('status')
       })
       setDialog(null)
-      setMessage('Stage added.')
-      await refresh()
-    } catch (error: any) { setMessage(error.response?.data?.message || 'Could not create stage') }
+      try {
+        await refresh()
+        setMessage(`Stage ${createdStage.number} saved as ${createdStage.status} and refreshed in the stage list.`)
+      } catch (error: any) {
+        setMessage(`Stage was saved in MongoDB, but the dashboard could not refresh. Reload before retrying to avoid creating a duplicate. ${error.response?.data?.message || ''}`.trim())
+      }
+    } catch (error: any) {
+      setMessage(operationFailure(error, 'Stage creation', 'Correct any reported fields before retrying; if the request timed out, refresh first to check whether the stage was saved.'))
+    }
   }
   function contentFromForm(form: FormData) {
     const paragraphs = String(form.get('letterParagraphs') || '').split(/\n\s*\n/).map(value => value.trim()).filter(Boolean)
@@ -778,7 +895,8 @@ function Admin() {
   async function saveStageContent(stageId: string, form: FormData) {
     const content = contentFromForm(form)
     await api.patch(`/admin/stages/${stageId}`, {
-      title: form.get('title'), subtitle: form.get('subtitle'), description: form.get('description'),
+      title: form.get('title'), type: form.get('type'), subtitle: form.get('subtitle'), description: form.get('description'),
+      instructions: form.get('instructions'), completionMessage: form.get('completionMessage'),
       participantRequirement: content.participantRequirement,
       requiredUploads: content.requiredUploads,
       letter: { ...content.letter, ...(editingStage?.letter?.imageMediaId ? { imageMedia: editingStage.letter.imageMediaId } : {}) },
@@ -839,24 +957,154 @@ function Admin() {
       await refresh()
     } catch (error: any) { setMessage(error.response?.data?.message || 'Could not update journey status') }
   }
-  async function createQR() {
-    const verificationCode = window.prompt('Create a private invitation code (10+ characters); share it separately from the QR:')
-    if (!verificationCode || verificationCode.length < 10) return
-    const expiryInput = window.prompt('Optional expiry date/time (e.g. 2026-12-01T18:00), or leave blank for no expiry:')
+  function openQRForm() {
+    if (!data?.journey) return
+    if (data.journey.status !== 'active') {
+      setMessage('Activate the journey before creating a QR invitation.')
+      return
+    }
+    if (!data.stages.length) {
+      setMessage('A QR invitation does not create a stage. Create a stage and choose “Publish now” first.')
+      setDialog('stage')
+      return
+    }
+    if (!data.stages.some((stage: Stage) => stage.status === 'active')) {
+      setMessage('Publish a stage first, then create its QR invitation.')
+      return
+    }
+    const recipientName = data.journey.recipientName?.trim().split(/\s+/)[0] || 'Arisha'
+    const baseLabel = `${recipientName} — New Year Secret Invitation`
+    const journeyId = String(data.journey._id)
+    const existingLabels = new Set(invitations
+      .filter((invitation: any) => String(invitation.journey?._id || invitation.journey || '') === journeyId)
+      .map((invitation: any) => invitation.label).filter(Boolean))
+    let invitationLabel = baseLabel
+    let labelNumber = 2
+    while (existingLabels.has(invitationLabel)) {
+      invitationLabel = `${baseLabel} ${labelNumber}`
+      labelNumber += 1
+    }
+    setQrLabel(invitationLabel)
+    setQrRecipientName(recipientName)
+    setQrHeadline(data.journey.title || 'A New Year Surprise')
+    setQrMessage(data.stages.find((stage: Stage) => stage.status === 'active')?.subtitle || '')
+    setQrPrintedDate('01.01.2027')
+    const defaultExpiry = new Date(2027, 0, 7, 23, 59)
+    setQrExpiry(defaultExpiry > new Date() ? '2027-01-07T23:59' : '')
+    setQrError('')
+    setShowVerificationCode(false)
+    try {
+      setVerificationCode(generateStrongPrivateCode())
+    } catch {
+      setVerificationCode('')
+      setQrError('Secure code generation is unavailable in this browser. Enter a private code manually or try an updated browser.')
+    }
+    setQrFormOpen(true)
+  }
+  function regeneratePrivateCode() {
+    try {
+      setVerificationCode(generateStrongPrivateCode())
+      setQrError('')
+    } catch {
+      setQrError('Secure code generation is unavailable in this browser. Enter a private code manually or try an updated browser.')
+    }
+  }
+  async function createQR(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!data?.journey) return
+    if (verificationCode.length < 10) {
+      setQrError('The private invitation code must be at least 10 characters.')
+      return
+    }
     let expiresAt: string | undefined
-    if (expiryInput?.trim()) {
-      const expiryDate = new Date(expiryInput)
+    if (qrExpiry) {
+      const expiryDate = new Date(qrExpiry)
       if (Number.isNaN(expiryDate.getTime()) || expiryDate <= new Date()) {
-        setMessage('Enter a valid future expiry date.')
+        setQrError('Choose a valid future expiry date and time, or leave expiry blank.')
         return
       }
       expiresAt = expiryDate.toISOString()
     }
+    setCreatingQR(true)
+    setQrError('')
     try {
-      const response = await api.post('/admin/qr', { journeyId: data?.journey?._id, verificationCode, expiresAt })
-      setQr({ recipientUrl: response.data.recipientUrl, svg: response.data.svg, png: response.data.png, invitationId: response.data.invitationId, expiresAt: response.data.expiresAt })
-      await refresh()
-    } catch (e: any) { alert(e.response?.data?.message || 'Unable to create QR') }
+      const response = await api.post('/admin/qr', { journeyId: data.journey._id, label: qrLabel.trim(), verificationCode, expiresAt })
+      const cardSvg = createInvitationCardSvg({ recipientName: qrRecipientName.trim(), headline: qrHeadline.trim(), message: qrMessage.trim(), printedDate: qrPrintedDate.trim(), qrPng: response.data.png })
+      setQr({ label: response.data.label, recipientUrl: response.data.recipientUrl, svg: response.data.svg, png: response.data.png, cardSvg, invitationId: response.data.invitationId, expiresAt: response.data.expiresAt })
+      setShowVerificationCode(false)
+      setQrFormOpen(false)
+      setMessage('Invitation saved and its QR image is ready. Download the QR and share the private code separately.')
+      try {
+        await refresh()
+      } catch (error: any) {
+        setMessage(`Invitation and QR were created, but the history could not refresh. The QR remains available here. ${error.response?.data?.message || ''}`.trim())
+      }
+    } catch (error: any) {
+      setQrError(operationFailure(error, 'QR invitation creation', 'Fix the reported issue before retrying. If the server connection dropped, close this form and refresh the invitation list first to avoid creating another invitation.'))
+    } finally {
+      setCreatingQR(false)
+    }
+  }
+  async function copyInvitationLink() {
+    if (!qr) return
+    try {
+      await navigator.clipboard.writeText(qr.recipientUrl)
+      setMessage('Invitation link copied. Share the private access code separately.')
+    } catch {
+      setMessage('Could not copy the invitation link automatically. Use “Open invitation” and copy its address; share the private code separately.')
+    }
+  }
+  async function copyPrivateAccessCode() {
+    if (!verificationCode) {
+      setMessage('The private code is no longer available in this page. Do not retry invitation creation; create a new invitation only if needed.')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(verificationCode)
+      setMessage('Private access code copied. Keep it private and share it separately from the QR after creation.')
+    } catch {
+      setMessage('Could not copy the private access code automatically. Reveal it here and copy it manually.')
+    }
+  }
+  function downloadInvitationCard() {
+    if (!qr) return
+    const cardImage = document.createElement('img')
+    cardImage.onload = () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 1200
+      canvas.height = 600
+      const context = canvas.getContext('2d')
+      if (!context) {
+        setMessage('The invitation was created, but this browser could not render the card PNG. Download the card SVG instead.')
+        return
+      }
+      context.drawImage(cardImage, 0, 0, canvas.width, canvas.height)
+      canvas.toBlob(blob => {
+        if (!blob) {
+          setMessage('The invitation was created, but the card PNG could not be exported. Download the card SVG instead.')
+          return
+        }
+        const url = URL.createObjectURL(blob)
+        const link = document.createElement('a')
+        link.href = url
+        link.download = 'arisha-new-year-secret-invitation.png'
+        link.click()
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+        setMessage('The browser was asked to download the invitation PNG. Check Downloads to confirm it was saved.')
+      }, 'image/png')
+    }
+    cardImage.onerror = () => setMessage('The invitation was created, but the personalized card could not be rendered. Download the QR PNG instead.')
+    cardImage.src = qr.cardSvg
+  }
+  function closeQR() {
+    setQr(null)
+    setVerificationCode('')
+    setShowVerificationCode(false)
+  }
+  function closeQRForm() {
+    setQrFormOpen(false)
+    setVerificationCode('')
+    setShowVerificationCode(false)
   }
   async function uploadWelcomeVideo(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
@@ -1061,20 +1309,40 @@ function Admin() {
     pendingApprovals: 0, approvedSubmissions: 0, rejectedSubmissions: 0, photos: 0,
     videos: 0, participants: 0, completedStages: 0, progress: 0
   }
-  const filteredAdminMedia = useMemo(() => media.filter(asset => {
+  const selectedId = String(data?.journey?._id || '')
+  const belongsToSelectedJourney = (item: any) => String(item.journey?._id || item.journey || '') === selectedId
+  const currentSubmissions = submissions.filter(belongsToSelectedJourney)
+  const currentParticipants = participantEntries.filter(belongsToSelectedJourney)
+  const currentQuizAttempts = quizAttempts.filter(belongsToSelectedJourney)
+  const currentInvitations = invitations.filter(belongsToSelectedJourney)
+  const currentRecipients = recipients.filter(belongsToSelectedJourney)
+  const currentMedia = media.filter(belongsToSelectedJourney)
+  const currentHelpConversations = helpConversations.filter(belongsToSelectedJourney)
+  const filteredAdminMedia = useMemo(() => currentMedia.filter(asset => {
     const matchesText = `${asset.title || ''} ${asset.description || ''} ${asset.stage?.title || ''} ${asset.purpose || ''} ${(asset.tags || []).join(' ')}`.toLowerCase().includes(adminMediaQuery.trim().toLowerCase())
     const matchesFilter = adminMediaFilter === 'all' || adminMediaFilter === asset.resourceType || adminMediaFilter === asset.approvalStatus
     return matchesText && matchesFilter
-  }), [media, adminMediaQuery, adminMediaFilter])
+  }), [currentMedia, adminMediaQuery, adminMediaFilter])
   const currentQuiz = editingStage?.quiz?.questions?.length ? JSON.stringify(editingStage.quiz, null, 2) : ''
+  const hasPublishedStage = Boolean(data?.stages?.some((stage: Stage) => stage.status === 'active'))
+  const hasLiveInvitation = currentInvitations.some((invitation: any) => !invitation.revokedAt && !invitation.usedAt && (!invitation.expiresAt || new Date(invitation.expiresAt) > new Date()))
+  const invitationScanCount = currentInvitations.reduce((total: number, invitation: any) => total + (invitation.scans?.length || 0), 0)
+  const qrWorkflowSteps = [
+    { title: 'Step 1 — Activate Journey', status: data?.journey?.status === 'active' ? 'Complete' : 'Needs action', detail: data?.journey?.status === 'active' ? 'Journey is active.' : 'Activate the journey before inviting a recipient.' },
+    { title: 'Step 2 — Create and Publish First Stage', status: hasPublishedStage ? 'Complete' : data?.stages?.length ? 'Needs publish' : 'Needs action', detail: hasPublishedStage ? 'A published stage is available.' : data?.stages?.length ? 'Publish one of the existing draft or locked stages.' : 'Create a stage and select “Publish now”.' },
+    { title: 'Step 3 — Generate QR Invitation', status: hasLiveInvitation ? 'Complete' : hasPublishedStage ? 'Ready' : 'Waiting', detail: hasLiveInvitation ? 'An active invitation is saved.' : hasPublishedStage ? 'Ready to create an invitation.' : 'Requires an active journey and a published stage.' },
+    { title: 'Step 4 — Download and Share QR', status: qr ? 'Ready now' : 'Waiting', detail: qr ? 'Download the PNG below and copy the invitation link. Share the access code separately.' : 'The generated QR and private link are shown immediately after creation.' },
+    { title: 'Step 5 — Recipient Scans QR', status: invitationScanCount ? `${invitationScanCount} scan(s)` : 'Waiting', detail: invitationScanCount ? 'Scan event(s) have been recorded.' : 'A scan is recorded when the recipient opens the invitation.' }
+  ]
   const unavailableSectionMessage = data
     ? 'Create a journey from Overview to unlock this section.'
     : message ? 'The dashboard could not load this section. Check the message above and retry.' : 'Your admin workspace is loading.'
   return <>
     <div className="page-heading" id="overview"><div><span className="eyebrow">YOUR PRIVATE CREATOR STUDIO</span><h1>Good evening, {getSession()?.name?.split(' ')[0] || 'Creator'}.</h1></div><div className="heading-actions">
+      {data?.journeys?.length > 1 && <label className="journey-selector">Journey<select aria-label="Select journey" value={selectedJourneyId || data.journey?._id || ''} onChange={event => setSelectedJourneyId(event.target.value)}>{data.journeys.map((journey: any) => <option key={journey._id} value={journey._id}>{journey.title} · {journey.status}</option>)}</select></label>}
       {data?.journey && <button className="small-button" onClick={() => setJourneyStatus(data.journey.status === 'active' ? 'paused' : 'active')}>{data.journey.status === 'active' ? 'Pause journey' : 'Activate journey'}</button>}
-      {data?.journey && <button className="gold-button" disabled={data.journey.status !== 'active'} onClick={createQR}>Create QR invitation</button>}
-      {!data?.journey && <button className="gold-button" onClick={() => setDialog('journey')}>Create journey</button>}
+      {data?.journey && <button className="gold-button" disabled={data.journey.status !== 'active'} onClick={openQRForm}>{currentInvitations.length ? 'Create another QR invitation' : 'Create QR invitation'}</button>}
+      <button className={data?.journey ? 'small-button' : 'gold-button'} onClick={() => setDialog('journey')}>{data?.journey ? 'Create another journey' : 'Create journey'}</button>
     </div></div>
     {message && <div className="notice" role="status">{message}<button onClick={() => setMessage('')} aria-label="Dismiss">×</button></div>}
     {data && !data.configuration?.cloudinaryConfigured && <div className="notice" role="status">Cloudinary is not configured. Media upload and playback are unavailable until private Cloudinary credentials are added to the server environment.</div>}
@@ -1082,10 +1350,14 @@ function Admin() {
     {dialog && <div className="dialog-backdrop"><form className="dialog-card editor-card" onSubmit={dialog === 'journey' ? createJourney : dialog === 'editJourney' ? saveJourneySettings : dialog === 'editStage' ? saveExistingStage : createStage}>
       <button type="button" className="dialog-close" onClick={() => { setDialog(null); setEditingStage(null) }} aria-label="Close">×</button>
       <span className="eyebrow">{dialog === 'journey' ? 'BEGIN A NEW STORY' : dialog === 'editJourney' ? 'JOURNEY SETTINGS' : dialog === 'editStage' ? 'CHAPTER EDITOR' : 'ADD A CHAPTER'}</span><h2>{dialog === 'journey' ? 'Create your journey' : dialog === 'editJourney' ? 'Edit journey details' : dialog === 'editStage' ? 'Edit chapter' : 'Create a stage'}</h2>
-      <label>{dialog === 'journey' || dialog === 'editJourney' ? 'Journey title' : 'Stage title'}<input name="title" defaultValue={dialog === 'editJourney' ? data?.journey?.title : editingStage?.title || ''} required placeholder={dialog === 'journey' ? 'Our Beautiful Secret Journey' : 'The Secret Begins'} /></label>
+      <label>      {dialog === 'journey' || dialog === 'editJourney' ? 'Journey title' : 'Recipient-facing chapter heading'}<input name="title" defaultValue={dialog === 'editJourney' ? data?.journey?.title : editingStage?.title || ''} required placeholder={dialog === 'journey' ? 'Our Beautiful Secret Journey' : 'The Secret Begins'} /></label>
       {dialog === 'journey' || dialog === 'editJourney' ? <><label>Recipient name<input name="recipientName" defaultValue={data?.journey?.recipientName || ''} required placeholder="Recipient name" /></label><label>Recipient email<input name="recipientEmail" defaultValue={data?.journey?.recipientEmail || ''} type="email" placeholder="Optional email" /></label>{dialog === 'editJourney' && <label>Minimum family participants<input name="minimumParticipants" type="number" min="1" defaultValue={data?.journey?.settings?.minimumParticipants || 4} /></label>}</> : <>
+        <p className="film-note">Recipient-facing content is configured here and saved to MongoDB. Use “Preview as Recipient” to check the complete experience without recording progress.</p>
+        <label>Stage type<select name="type" defaultValue={editingStage?.type || 'mixed'}><option value="story">Story / letter</option><option value="quiz">Quiz challenge</option><option value="memory">Memory upload</option><option value="mixed">Mixed experience</option></select></label>
         <label>Subtitle<input name="subtitle" defaultValue={editingStage?.subtitle || ''} placeholder="A little mystery, just for you" /></label>
         <label>Description<textarea name="description" defaultValue={editingStage?.description || ''} rows={3} placeholder="What awaits in this chapter?" /></label>
+        <label>Instructions shown to recipient<textarea name="instructions" defaultValue={editingStage?.instructions || ''} maxLength={5000} rows={3} placeholder="What should the recipient do in this chapter?" /></label>
+        <label>Completion message<textarea name="completionMessage" defaultValue={editingStage?.completionMessage || ''} maxLength={2000} rows={2} placeholder="A warm message shown after the chapter is approved." /></label>
         <label>Required approved family participants<input name="participantRequirement" type="number" min="0" defaultValue={editingStage?.participantRequirement ?? 4} /></label>
         <label>Required recipient uploads<input name="requiredUploads" type="number" min="0" max="20" defaultValue={editingStage?.requiredUploads ?? 0} /></label>
         {dialog === 'stage' && <label>Initial chapter state<select name="status" defaultValue="draft"><option value="draft">Save as draft</option><option value="active">Publish now</option><option value="locked">Create locked</option></select></label>}
@@ -1106,7 +1378,8 @@ function Admin() {
       </>}
       <button className="gold-button full" type="submit">{dialog === 'journey' ? 'Create journey' : dialog === 'editJourney' ? 'Save journey details' : dialog === 'editStage' ? 'Save chapter' : 'Add chapter'}</button>
     </form></div>}
-    {qr && <div className="qr-modal qr-dialog" role="dialog" aria-label="QR invitation"><button className="qr-close" onClick={() => setQr(null)} aria-label="Close">×</button><div dangerouslySetInnerHTML={{ __html: qr.svg }} /><b>Private invitation ready</b><a href={qr.recipientUrl} target="_blank" rel="noreferrer">Open invitation</a>{qr.expiresAt && <small>Expires {new Date(qr.expiresAt).toLocaleString()}</small>}<div className="qr-actions"><a href={qr.png} download="secret-journey-invitation.png">Download PNG</a><a href={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`} download="secret-journey-invitation.svg">Download SVG</a><button onClick={() => window.print()}>Print</button></div><small>Share the private access code separately from this QR.</small></div>}
+    {qrFormOpen && <div className="dialog-backdrop"><form className="dialog-card editor-card qr-create-card" onSubmit={createQR} aria-labelledby="qr-create-heading"><button type="button" className="dialog-close" onClick={closeQRForm} aria-label="Close">×</button><span className="eyebrow">PRIVATE ACCESS</span><h2 id="qr-create-heading">Create QR invitation</h2><p className="film-note">A private code is generated in this browser. The server stores only its verification hash; share the code separately from the QR.</p><label>Invitation label<input value={qrLabel} onChange={event => setQrLabel(event.target.value)} maxLength={100} required /></label><label>Name shown on the card<input value={qrRecipientName} onChange={event => setQrRecipientName(event.target.value)} maxLength={80} required /></label><label>Card heading<input value={qrHeadline} onChange={event => setQrHeadline(event.target.value)} maxLength={100} required /></label><label>Card message<input value={qrMessage} onChange={event => setQrMessage(event.target.value)} maxLength={140} /></label><label>Date printed on the card<input value={qrPrintedDate} onChange={event => setQrPrintedDate(event.target.value)} maxLength={40} /></label><div className="private-code-panel"><span>Strong private access code</span><strong>{showVerificationCode ? verificationCode : '••••••••••••••••'}</strong><div className="qr-actions"><button type="button" onClick={() => setShowVerificationCode(value => !value)}>{showVerificationCode ? 'Hide code' : 'Reveal code'}</button><button type="button" onClick={copyPrivateAccessCode} disabled={!verificationCode}>Copy code</button></div><small>Generated using browser cryptography. Closing this form clears it; the server stores only a hash.</small></div><button className="small-button qr-code-generate" type="button" onClick={regeneratePrivateCode}>Generate a new strong code</button><label>Expiry date and time (optional)<input type="datetime-local" value={qrExpiry} onChange={event => setQrExpiry(event.target.value)} /></label>{qrError && <p className="error" role="alert">{qrError}</p>}<button className="gold-button full" type="submit" disabled={creatingQR || verificationCode.length < 10}>{creatingQR ? 'Creating invitation…' : 'Generate QR and save invitation'}</button></form></div>}
+    {qr && <div className="qr-modal qr-dialog" role="dialog" aria-label="QR invitation"><button className="qr-close" onClick={closeQR} aria-label="Close">×</button><img className="qr-card-preview" src={qr.cardSvg} alt={`Floral invitation card for ${qrRecipientName}`} /><b>{qr.label || 'Private invitation'} · Active</b><small>{qr.expiresAt ? `Expires ${new Date(qr.expiresAt).toLocaleString()}` : 'No expiry'}</small><a href={`${qr.recipientUrl}?preview=1`} target="_blank" rel="noreferrer">Open live recipient link (read-only preview; no scan/claim)</a><div className="private-code-panel"><span>Private access code</span><strong>{showVerificationCode ? verificationCode : '••••••••••••••••'}</strong><div className="qr-actions"><button onClick={() => setShowVerificationCode(value => !value)}>{showVerificationCode ? 'Hide code' : 'Reveal code'}</button><button onClick={copyPrivateAccessCode}>Copy code</button></div><small>This code is held only in this admin page; closing it clears the code. The backend stores only a hash.</small></div><div className="qr-actions"><button onClick={downloadInvitationCard}>Download invitation card PNG</button><a href={qr.cardSvg} download="arisha-new-year-secret-invitation.svg">Card SVG</a><a href={qr.png} download="secret-journey-qr.png">QR PNG</a><a href={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`} download="secret-journey-qr.svg">QR SVG</a><button onClick={copyInvitationLink}>Copy link</button></div><small>Send the card/QR and private code in separate messages.</small></div>}
     <section className="stats-grid">{[
       ['Total journeys', stats.totalJourneys, 'Created by this admin'], ['Total chapters', stats.totalStages, 'Across your journeys'],
       ['Recipients', stats.totalRecipients, 'Verified accounts'], ['QR scans', stats.qrScans, 'Recorded invitation scans'],
@@ -1117,7 +1390,7 @@ function Admin() {
     ].map(([title, value, note]) => <article className="stat-card" key={String(title)}><span>{title}</span><strong>{value}</strong><small>{note}</small></article>)}</section>
     {data?.journey && <section className="panel admin-lower-panel welcome-admin-panel"><div className="panel-heading"><div><span>THE FIRST HELLO</span><h2>Welcome video</h2></div></div>{data.journey.settings?.welcomeVideoUrl && <video src={data.journey.settings.welcomeVideoUrl} controls playsInline /> }<p className="film-note">Upload a private welcome video. This media is visible only to the invited recipient.</p><label className="small-button welcome-upload"><Upload size={15} />{adminUploadProgress === null ? data.journey.settings?.welcomeVideoUrl ? 'Replace welcome video' : 'Upload welcome video' : `Uploading ${adminUploadProgress}%`}<input type="file" accept="video/mp4,video/quicktime,video/webm" onChange={uploadWelcomeVideo} disabled={adminUploadProgress !== null} /></label></section>}
     <section className="admin-grid">
-      <article className="panel" id="journeys"><div className="panel-heading"><div><span>STORY CHAPTERS · {data?.journey?.status || 'NO JOURNEY'}</span><h2>{data?.journey?.title || 'Surprise stages'}</h2><small>Drag chapters to reorder, or use the arrow controls.</small></div>{data?.journey && <button className="small-button" onClick={() => setDialog('stage')}>+ Add stage</button>}</div>
+      <article className="panel" id="journeys"><div className="panel-heading"><div><span>STORY CHAPTERS · {data?.journey?.status || 'NO JOURNEY'}</span><h2>{data?.journey?.title || 'Surprise stages'}</h2><small>Drag chapters to reorder, or use the arrow controls.</small></div>{data?.journey && <div className="stage-manager-actions"><Link className="small-button" to={`/admin/preview?journeyId=${encodeURIComponent(data.journey._id)}`}>Preview as Recipient</Link><button className="small-button" onClick={() => setDialog('stage')}>+ Add stage</button></div>}</div>
         <div className="letters-quiz-shortcut" id="letters-quizzes"><div><h3>Letters &amp; quizzes</h3><p>Open a chapter editor to create its private letter and quiz.</p></div>{data?.stages?.[0] && <button className="small-button" onClick={() => openStageEditor(data.stages[0])}>Edit first chapter</button>}</div>
         {(data?.stages || []).map((stage: Stage, index: number) => <div
           className={`stage-row ${draggedStageId === stage._id ? 'dragging' : ''}`}
@@ -1128,7 +1401,7 @@ function Admin() {
           onDrop={event => { event.preventDefault(); if (draggedStageId) void dropStage(draggedStageId, stage._id); setDraggedStageId(null) }}
           onDragEnd={() => setDraggedStageId(null)}
         >
-          <b>{String(stage.number).padStart(2, '0')}</b><span><strong>{stage.title}</strong><small>{stage.subtitle}</small></span><em className={stage.status === 'active' ? 'status active' : 'status'}>{stage.status}</em>
+          <b>{String(stage.number).padStart(2, '0')}</b><span><strong>{stage.title}</strong><small>{stage.type || 'mixed'}{stage.subtitle ? ` · ${stage.subtitle}` : ''}</small></span><em className={stage.status === 'active' ? 'status active' : 'status'}>{stage.status}</em>
           <div className="stage-row-actions">
             <button className="tiny-button" disabled={index === 0} onClick={() => moveStage(stage._id, -1)} aria-label="Move chapter up">↑</button>
             <button className="tiny-button" disabled={index === data.stages.length - 1} onClick={() => moveStage(stage._id, 1)} aria-label="Move chapter down">↓</button>
@@ -1143,16 +1416,16 @@ function Admin() {
         {data && !data.journey && <p className="empty-state">Create a journey to start adding private chapters.</p>}
       </article>
       <article className="panel" id="submissions"><div className="panel-heading"><div><span>WAITING ROOM</span><h2>Submission review</h2></div></div>
-        {submissions.length ? submissions.map((submission: any) => <div className="review-card" key={submission._id}><b>{submission.stage?.title || 'Chapter submission'}</b><small>{submission.recipient?.name} · {new Date(submission.createdAt).toLocaleString()} · {submission.status}</small><div className="review-media">{submission.media?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || 'Submission'} />)}</div>{submission.history?.length > 1 && <div className="review-history">{submission.history.map((entry: any, index: number) => <small key={`${entry.status}-${index}`}>{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>}{['submitted', 'pending_review'].includes(submission.status) && <div className="review-actions"><button className="small-button" onClick={() => reviewSubmission(submission._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewSubmission(submission._id, 'rejected')}>Request resubmission</button></div>}</div>) : <p className="empty-state">No submissions received yet.</p>}
+        {currentSubmissions.length ? currentSubmissions.map((submission: any) => <div className="review-card" key={submission._id}><b>{submission.stage?.title || 'Chapter submission'}</b><small>{submission.recipient?.name} · {new Date(submission.createdAt).toLocaleString()} · {submission.status}</small><div className="review-media">{submission.media?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || 'Submission'} />)}</div>{submission.history?.length > 1 && <div className="review-history">{submission.history.map((entry: any, index: number) => <small key={`${entry.status}-${index}`}>{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>}{['submitted', 'pending_review'].includes(submission.status) && <div className="review-actions"><button className="small-button" onClick={() => reviewSubmission(submission._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewSubmission(submission._id, 'rejected')}>Request resubmission</button></div>}</div>) : <p className="empty-state">No submissions received yet.</p>}
       </article>
     </section>
-    {data?.journey && <section className="panel admin-lower-panel" id="recipients"><div className="panel-heading"><div><span>VERIFIED ACCESS</span><h2>Recipients</h2></div></div>{recipients.length ? recipients.map(recipient => <div className="review-inline" key={recipient._id}><span><b>{recipient.name}</b><small>{recipient.email} · {recipient.journey?.title} · verified {new Date(recipient.verifiedAt).toLocaleDateString()}</small></span><small>{recipient.isActive ? 'Active' : 'Disabled'}</small></div>) : <p className="empty-state">Recipients will appear after verifying an invitation.</p>}</section>}
-    {data?.journey && <section className="panel admin-lower-panel" id="participants"><div className="panel-heading"><div><span>CONSENTED FAMILY MEMORIES</span><h2>Participant approvals</h2></div></div>{participantEntries.length ? participantEntries.map((participant: any) => <div className="review-card" key={participant._id}><b>{participant.nickname || participant.name}</b><small>{participant.stage?.title} · {participant.status} · {new Date(participant.createdAt).toLocaleString()}</small><div className="review-media">{participant.mediaAssets?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || participant.name} />)}</div>{participant.status === 'pending' && <div className="review-actions"><button className="small-button" onClick={() => reviewParticipant(participant._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewParticipant(participant._id, 'rejected')}>Reject</button></div>}{participant.history?.map((entry: any, index: number) => <small key={`${entry.status}-${index}`} className="review-history-item">{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>) : <p className="empty-state">Consented family memories will appear here for review.</p>}</section>}
-    {quizAttempts.length > 0 && <section className="panel admin-lower-panel"><div className="panel-heading"><div><span>MANUAL REVIEW</span><h2>Short-answer quiz responses</h2></div></div>{quizAttempts.map((attempt: any) => <div className="review-inline" key={attempt._id}><span><b>{attempt.stage?.title} · {attempt.recipient?.name}</b><small>{attempt.answers.map((answer: any) => String(answer.answer)).join(' · ')}</small></span><button className="small-button" onClick={() => reviewQuiz(attempt._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewQuiz(attempt._id, 'rejected')}>Request retry</button></div>)}</section>}
-    {data?.journey && <section className="panel admin-lower-panel" id="qr"><div className="panel-heading"><div><span>PRIVATE ACCESS</span><h2>QR invitations</h2></div><button className="small-button" disabled={data.journey.status !== 'active' || !data.stages.some((stage: Stage) => stage.status === 'active')} onClick={createQR}>Create invitation</button></div>{invitations.length ? invitations.map((invitation: any) => <div className="review-card qr-history-card" key={invitation._id}><b>{invitation.journey?.title || 'Journey invitation'}</b><small>{invitation.scans?.length || 0} unique scan(s) · {invitation.revokedAt ? 'revoked' : invitation.usedAt ? 'claimed' : invitation.expiresAt ? `expires ${new Date(invitation.expiresAt).toLocaleDateString()}` : 'no expiry'}</small>{invitation.scans?.map((scan: any, index: number) => <small key={`${scan.at}-${index}`}>Scan {new Date(scan.at).toLocaleString()} · {scan.device}</small>)}{!invitation.revokedAt && !invitation.usedAt && <button className="small-button reject-button" onClick={() => revokeInvitation(invitation._id)}>Revoke</button>}</div>) : <p className="empty-state">Create a private QR after activating the journey and publishing an available chapter.</p>}</section>}
+    {data?.journey && <section className="panel admin-lower-panel" id="recipients"><div className="panel-heading"><div><span>VERIFIED ACCESS</span><h2>Recipients</h2></div></div>{currentRecipients.length ? currentRecipients.map(recipient => <div className="review-inline" key={recipient._id}><span><b>{recipient.name}</b><small>{recipient.email} · {recipient.journey?.title} · verified {new Date(recipient.verifiedAt).toLocaleDateString()}</small></span><small>{recipient.isActive ? 'Active' : 'Disabled'}</small></div>) : <p className="empty-state">Recipients will appear after verifying an invitation.</p>}</section>}
+    {data?.journey && <section className="panel admin-lower-panel" id="participants"><div className="panel-heading"><div><span>CONSENTED FAMILY MEMORIES</span><h2>Participant approvals</h2></div></div>{currentParticipants.length ? currentParticipants.map((participant: any) => <div className="review-card" key={participant._id}><b>{participant.nickname || participant.name}</b><small>{participant.stage?.title} · {participant.status} · {new Date(participant.createdAt).toLocaleString()}</small><div className="review-media">{participant.mediaAssets?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || participant.name} />)}</div>{participant.status === 'pending' && <div className="review-actions"><button className="small-button" onClick={() => reviewParticipant(participant._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewParticipant(participant._id, 'rejected')}>Reject</button></div>}{participant.history?.map((entry: any, index: number) => <small key={`${entry.status}-${index}`} className="review-history-item">{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>) : <p className="empty-state">Consented family memories will appear here for review.</p>}</section>}
+    {currentQuizAttempts.length > 0 && <section className="panel admin-lower-panel"><div className="panel-heading"><div><span>MANUAL REVIEW</span><h2>Short-answer quiz responses</h2></div></div>{currentQuizAttempts.map((attempt: any) => <div className="review-inline" key={attempt._id}><span><b>{attempt.stage?.title} · {attempt.recipient?.name}</b><small>{attempt.answers.map((answer: any) => String(answer.answer)).join(' · ')}</small></span><button className="small-button" onClick={() => reviewQuiz(attempt._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewQuiz(attempt._id, 'rejected')}>Request retry</button></div>)}</section>}
+    {data?.journey && <section className="panel admin-lower-panel" id="qr"><div className="panel-heading"><div><span>PRIVATE ACCESS</span><h2>My QR Invitations</h2></div><button className="small-button" onClick={openQRForm}>{currentInvitations.length ? 'Create another QR invitation' : 'Generate QR invitation'}</button></div><p className="film-note">You can create multiple separate invitations for this journey. Each gets its own link and private code; existing invitations remain active until they expire or are revoked.</p><div className="qr-workflow" aria-label="QR invitation workflow">{qrWorkflowSteps.map(step => <article className="qr-workflow-step" key={step.title}><b>{step.title}</b><strong>{step.status}</strong><small>{step.detail}</small></article>)}</div>{!hasPublishedStage && data.journey.status !== 'active' && <button className="small-button" onClick={() => void setJourneyStatus('active')}>Activate journey</button>}{!hasPublishedStage && data.journey.status === 'active' && !data.stages.length && <button className="small-button" onClick={() => setDialog('stage')}>Create a stage</button>}{!hasPublishedStage && data.stages.length > 0 && <a className="small-button qr-workflow-action" href="#journeys">Go to stages and publish one</a>}{currentInvitations.length ? currentInvitations.map((invitation: any) => <div className="review-card qr-history-card" key={invitation._id}><b>{invitation.label || invitation.journey?.title || 'Journey invitation'}</b><small>Status: {invitation.revokedAt ? 'revoked' : invitation.usedAt ? 'claimed' : invitation.expiresAt && new Date(invitation.expiresAt) <= new Date() ? 'expired' : 'active'} · {invitation.scans?.length || 0} scan(s) · {invitation.expiresAt ? `expires ${new Date(invitation.expiresAt).toLocaleString()}` : 'no expiry'}</small>{invitation.scans?.map((scan: any, index: number) => <small key={`${scan.at}-${index}`}>Scan {new Date(scan.at).toLocaleString()} · {scan.device}</small>)}{!invitation.revokedAt && !invitation.usedAt && <button className="small-button reject-button" onClick={() => revokeInvitation(invitation._id)}>Revoke</button>}</div>) : <p className="empty-state">{data.journey.status !== 'active' ? 'Activate the journey before creating an invitation.' : !data.stages.length ? 'A QR invitation does not create stages. Create and publish a stage first.' : !hasPublishedStage ? 'Publish an existing stage to create its QR invitation.' : 'No invitations yet. Generate one to view its QR image and share its private access code separately.'}</p>}</section>}
     {data?.journey && <section className="panel admin-lower-panel" id="media-gallery"><div className="panel-heading"><div><span>PRIVATE ASSETS</span><h2>Media gallery</h2></div></div>
       <div className="gallery-tools"><label className="gallery-search"><Search size={16} /><input value={adminMediaQuery} onChange={event => setAdminMediaQuery(event.target.value)} placeholder="Search title, chapter, purpose..." aria-label="Search admin media" /></label><label className="gallery-select"><span className="sr-only">Filter assets</span><select value={adminMediaFilter} onChange={event => setAdminMediaFilter(event.target.value)}><option value="all">All statuses and types</option><option value="image">Images</option><option value="video">Videos</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="rejected">Rejected</option></select></label></div>
-      {media.length ? filteredAdminMedia.length ? <div className="gallery-grid">{filteredAdminMedia.map(asset => <article className="gallery-item" key={asset._id}>{asset.resourceType === 'video' ? <video src={asset.secureUrl} controls playsInline /> : <img src={asset.secureUrl} alt={asset.title || 'Journey media'} loading="lazy" />}<b>{asset.title || asset.resourceType}</b><small>{asset.stage?.title || 'Welcome media'} · {asset.approvalStatus}</small>{asset.approvalStatus === 'approved' && <a className="download-link" href={`${apiBaseUrl}/admin/media/${asset._id}/download`}>Download private copy</a>}{asset.approvalStatus === 'approved' && asset.purpose !== 'final-film' && <button className="text-button download-permission" onClick={() => updateDownloadPermission(asset, !asset.downloadAllowed)}>{asset.downloadAllowed ? 'Disable recipient downloads' : 'Allow recipient downloads'}</button>}</article>)}</div> : <p className="empty-state">No media matches those filters.</p> : <p className="empty-state">Media will appear here after Cloudinary is configured and files are uploaded.</p>}</section>}
+      {currentMedia.length ? filteredAdminMedia.length ? <div className="gallery-grid">{filteredAdminMedia.map(asset => <article className="gallery-item" key={asset._id}>{asset.resourceType === 'video' ? <video src={asset.secureUrl} controls playsInline /> : <img src={asset.secureUrl} alt={asset.title || 'Journey media'} loading="lazy" />}<b>{asset.title || asset.resourceType}</b><small>{asset.stage?.title || 'Welcome media'} · {asset.approvalStatus}</small>{asset.approvalStatus === 'approved' && <a className="download-link" href={`${apiBaseUrl}/admin/media/${asset._id}/download`}>Download private copy</a>}{asset.approvalStatus === 'approved' && asset.purpose !== 'final-film' && <button className="text-button download-permission" onClick={() => updateDownloadPermission(asset, !asset.downloadAllowed)}>{asset.downloadAllowed ? 'Disable recipient downloads' : 'Allow recipient downloads'}</button>}</article>)}</div> : <p className="empty-state">No media matches those filters.</p> : <p className="empty-state">Media will appear here after Cloudinary is configured and files are uploaded.</p>}</section>}
     {data?.journey && <section className="panel admin-lower-panel final-studio" id="final-film">
       <div className="panel-heading"><div><span>FINAL MEMORY STUDIO</span><h2>Our Beautiful Secret Journey</h2></div>{savedFilm && <button className="small-button" onClick={exportManifest}>Export / share render manifest</button>}</div>
       <p className="film-note">Build the timeline from approved memories, export it for local FFmpeg rendering, then upload and publish the finished MP4. Rendering never runs inside Vercel functions.</p>
@@ -1191,11 +1464,13 @@ function Admin() {
       <div className="panel-heading"><div><span>SETTINGS</span><h2>Journey details</h2><small>Manage the recipient and participation requirements.</small></div><button className="small-button" onClick={() => setDialog('editJourney')}>Edit journey details</button></div>
       <p className="film-note">{data.journey.title} · Recipient: {data.journey.recipientName || 'Not set'}</p>
     </section>}
+    {data?.journey && <AdminHelpRequests conversations={currentHelpConversations} onRefresh={refresh} />}
     {data?.journey && <AdminGiftHunt journeyId={data.journey._id} />}
     {!data?.journey && <>
       <AdminSectionPlaceholder id="qr" title="QR invitations" description={unavailableSectionMessage} />
       <AdminSectionPlaceholder id="recipients" title="Recipients" description={unavailableSectionMessage} />
       <AdminSectionPlaceholder id="participants" title="Family memories" description={unavailableSectionMessage} />
+      <AdminSectionPlaceholder id="help-requests" title="Help requests" description={unavailableSectionMessage} />
       <AdminSectionPlaceholder id="media-gallery" title="Media gallery" description={unavailableSectionMessage} />
       <AdminSectionPlaceholder id="final-film" title="Final memory studio" description={unavailableSectionMessage} />
       <AdminSectionPlaceholder id="gift-map" title="The Secret Gift Map" description="Create a journey first, then prepare its private gift hunt." />
@@ -1204,21 +1479,410 @@ function Admin() {
   </>
 }
 
+function AdminHelpRequests({ conversations, onRefresh }: { conversations: any[]; onRefresh: () => Promise<void> }) {
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState('')
+
+  async function reply(conversationId: string) {
+    const message = (drafts[conversationId] || '').trim()
+    if (!message) return
+    setBusy(conversationId)
+    setError('')
+    try {
+      await api.post(`/admin/help/${conversationId}/messages`, { message })
+      setDrafts(current => ({ ...current, [conversationId]: '' }))
+      await onRefresh()
+    } catch (requestError: any) {
+      setError(operationFailure(requestError, 'Help reply', 'Check the conversation and retry; the existing history is preserved.'))
+    } finally { setBusy('') }
+  }
+
+  async function resolve(conversationId: string) {
+    setBusy(conversationId)
+    setError('')
+    try { await api.post(`/admin/help/${conversationId}/resolve`); await onRefresh() }
+    catch (requestError: any) {
+      setError(operationFailure(requestError, 'Resolve help request', 'Refresh the conversation status before retrying.'))
+    } finally { setBusy('') }
+  }
+
+  return <section className="panel admin-lower-panel help-requests-panel" id="help-requests">
+    <div className="panel-heading"><div><span>PRIVATE CONVERSATIONS</span><h2>Help requests</h2></div></div>
+    {error && <p className="error" role="alert">{error}</p>}
+    {conversations.length ? conversations.map(conversation => <article className="help-conversation" key={conversation._id}>
+      <header><span><b>{conversation.recipient?.name || 'Recipient'}</b><small>{conversation.journey?.title} · {conversation.status}</small></span><small>{new Date(conversation.updatedAt).toLocaleString()}</small></header>
+      <div className="help-thread">{conversation.messages.map((message: any) => <div className={`help-message ${message.senderRole}`} key={message._id}>
+        <b>{message.senderRole === 'admin' ? 'You' : message.senderName}</b>
+        {message.stage && <small>Chapter {String(message.stage.number).padStart(2, '0')} · {message.stage.title}</small>}
+        <p>{message.body}</p>
+        {message.attachment?.secureUrl && <a href={message.attachment.secureUrl} target="_blank" rel="noreferrer"><img src={message.attachment.secureUrl} alt="Private recipient help attachment" /></a>}
+        <time>{new Date(message.createdAt).toLocaleString()}</time>
+      </div>)}</div>
+      <label>Reply to {conversation.recipient?.name || 'recipient'}<textarea value={drafts[conversation._id] || ''} maxLength={2000} onChange={event => setDrafts(current => ({ ...current, [conversation._id]: event.target.value }))} /></label>
+      <div className="help-actions"><button className="small-button" disabled={busy === conversation._id || !(drafts[conversation._id] || '').trim()} onClick={() => void reply(conversation._id)}>{busy === conversation._id ? 'Sending…' : 'Send private reply'}</button>{conversation.status !== 'resolved' && <button className="small-button" disabled={busy === conversation._id} onClick={() => void resolve(conversation._id)}>Mark resolved</button>}</div>
+    </article>) : <p className="empty-state">Private recipient help messages will appear here.</p>}
+  </section>
+}
+
 function StagePreview({ stage, onClose }: { stage: Stage; onClose: () => void }) {
   return <div className="dialog-backdrop stage-backdrop" role="dialog" aria-modal="true" aria-label={`${stage.title} preview`}>
     <section className="stage-dialog preview-dialog">
       <button className="dialog-close" onClick={onClose} aria-label="Close preview">×</button>
       <span className="eyebrow">RECIPIENT PREVIEW · CHAPTER {String(stage.number).padStart(2, '0')}</span>
-      <h2>{stage.title}</h2><p className="stage-intro">{stage.description || stage.subtitle}</p>
+      <h2>{stage.title}</h2>
+      {stage.subtitle && <p className="stage-subtitle">{stage.subtitle}</p>}
+      {stage.description && <p className="stage-intro">{stage.description}</p>}
+      {stage.instructions && <section className="stage-instructions"><b>Recipient instructions</b><p>{stage.instructions}</p></section>}
       {stage.coverImageUrl && <img className="preview-image" src={stage.coverImageUrl} alt="Chapter cover" />}
       {stage.flyerUrl && <img className="preview-image" src={stage.flyerUrl} alt="Chapter flyer" />}
       {stage.instructionVideoUrl && <video className="preview-image" src={stage.instructionVideoUrl} controls playsInline />}
       {stage.letter?.heading && <section className="letter-card"><h3>{stage.letter.heading}</h3>{stage.letter.paragraphs?.map((paragraph, index) => <p key={index}>{paragraph}</p>)}</section>}
       {stage.quiz?.questions?.length ? <section className="quiz-area"><h3>Chapter quiz</h3>{stage.quiz.questions.map((question: any, index: number) => <p key={index}>{index + 1}. {question.prompt}</p>)}</section> : null}
+      {stage.completionMessage && <section className="completed-note"><b>Completion message</b><p>{stage.completionMessage}</p></section>}
       <p className="preview-requirements">{stage.requiredUploads || 0} recipient uploads · {stage.participantRequirement || 0} approved family participants · Creator review required</p>
       <small>This is a read-only content preview; recipient progress, consent, and quiz submissions are not simulated here.</small>
     </section>
   </div>
+}
+
+function RecipientLetterPage() {
+  const { stageId } = useParams()
+  const [detail, setDetail] = useState<any>(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [opened, setOpened] = useState(false)
+  const [scrollProgress, setScrollProgress] = useState(0)
+  const [secondsSpent, setSecondsSpent] = useState(0)
+  const [confirmed, setConfirmed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const scrollProgressRef = useRef(0)
+  const requestInFlightRef = useRef(false)
+
+  useEffect(() => {
+    let active = true
+    api.get(`/recipient/stages/${stageId}`)
+      .then(({ data }) => {
+        if (!active) return
+        setDetail(data)
+        setConfirmed(Boolean(data.letterProgress?.markedRead))
+        setError('')
+      })
+      .catch((err: any) => {
+        if (active) setError(err.response?.data?.message || 'Could not load this chapter')
+      })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [stageId])
+
+  const saveProgress = useCallback(async (markedRead = false) => {
+    if (!stageId || requestInFlightRef.current) return null
+    requestInFlightRef.current = true
+    try {
+      const { data } = await api.post(`/recipient/letters/${stageId}/progress`, {
+        scrollProgress: scrollProgressRef.current,
+        markedRead
+      })
+      setSecondsSpent(data.secondsSpent || 0)
+      setConfirmed(Boolean(data.markedRead))
+      setError('')
+      return data
+    } catch (err: any) {
+      setError(err.response?.data?.message || 'Could not save your letter progress')
+      return null
+    } finally {
+      requestInFlightRef.current = false
+    }
+  }, [stageId])
+
+  useEffect(() => {
+    if (!opened || confirmed) return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void saveProgress()
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [opened, confirmed, saveProgress])
+
+  function recordScroll() {
+    const element = scrollRef.current
+    if (!element) return
+    const range = element.scrollHeight - element.clientHeight
+    const progress = range <= 0 ? 100 : Math.min(100, Math.round(element.scrollTop / range * 100))
+    scrollProgressRef.current = progress
+    setScrollProgress(progress)
+  }
+
+  async function beginReading() {
+    setBusy(true)
+    const progress = await saveProgress()
+    if (progress) {
+      setOpened(true)
+      window.requestAnimationFrame(recordScroll)
+    }
+    setBusy(false)
+  }
+
+  async function confirmRead() {
+    setBusy(true)
+    const progress = await saveProgress(true)
+    if (progress && !progress.markedRead) setError('Keep reading until the time and scroll requirements are met, then confirm again.')
+    setBusy(false)
+  }
+
+  const stage: Stage | undefined = detail?.stage
+  const letter = stage?.letter
+  const requiredSeconds = letter?.requiredReadingSeconds || 20
+
+  return <main className="letter-reader-page">
+    <Link className="final-reveal-back" to="/recipient"><ArrowRight size={16} /> Back to your journey</Link>
+    {loading && <p className="empty-state">Opening your letter…</p>}
+    {error && <div className="notice" role="alert">{error}</div>}
+    {stage && <article className="secret-letter-reader">
+      <span className="eyebrow">CHAPTER {String(stage.number).padStart(2, '0')} · A PRIVATE LETTER</span>
+      <h1>{stage.title}</h1>
+      {stage.subtitle && <p className="stage-subtitle">{stage.subtitle}</p>}
+      {stage.flyerUrl && <img className="letter-reader-image" src={stage.flyerUrl} alt="Your chapter letter" />}
+      {letter?.imageUrl && <img className="letter-reader-image" src={letter.imageUrl} alt="Illustration for your letter" />}
+      {!letter?.heading && !letter?.paragraphs?.length && <p className="empty-state">A letter has not been added to this chapter yet.</p>}
+      {!opened && letter && <button className="gold-button" disabled={busy} onClick={beginReading}>Read Your Secret Letter</button>}
+      {opened && letter && <>
+        <div className="letter-reader-scroll" ref={scrollRef} onScroll={recordScroll}>
+          <h2>{letter.heading || 'A letter for you'}</h2>
+          {(letter.paragraphs || []).map((paragraph: string, index: number) => <p key={index}>{paragraph}</p>)}
+        </div>
+        <p className="film-note">Progress records that the letter was opened and that you confirmed completion; it cannot prove that someone actually read it.</p>
+        <p className="letter-reader-progress">{Math.min(100, Math.round(secondsSpent / requiredSeconds * 100))}% reading time · {scrollProgress}% scroll</p>
+        {!confirmed && <button className="gold-button" disabled={busy || secondsSpent < requiredSeconds || scrollProgress < 90} onClick={confirmRead}>I’ve finished reading</button>}
+      </>}
+      {confirmed && <Link className="gold-button" to="/recipient">Continue Your Journey <ArrowRight size={17} /></Link>}
+    </article>}
+  </main>
+}
+
+function RecipientPreview() {
+  const [data, setData] = useState<any>(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [selectedStageId, setSelectedStageId] = useState('')
+  const [showPublishedOnly, setShowPublishedOnly] = useState(false)
+  const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop')
+
+  useEffect(() => {
+    let active = true
+    async function loadPreview() {
+      try {
+        const params = new URLSearchParams(window.location.search)
+        let journeyId = params.get('journeyId')
+        if (!journeyId) {
+          const dashboard = await api.get('/admin/dashboard')
+          journeyId = dashboard.data.journey?._id || null
+        }
+        if (!journeyId) {
+          setError('Create or select a journey before opening its recipient preview.')
+          return
+        }
+        const { data: preview } = await api.get(`/admin/journey/${encodeURIComponent(journeyId)}/preview`)
+        if (!active) return
+        setData(preview)
+        const requestedStageId = params.get('stageId')
+        setSelectedStageId(
+          preview.stages.some((stage: Stage) => stage._id === requestedStageId)
+            ? requestedStageId
+            : preview.stages.find((stage: Stage) => stage.status === 'active')?._id || preview.stages[0]?._id || ''
+        )
+        setError('')
+      } catch (err: any) {
+        if (active) setError(err.response?.data?.message || 'Could not load the recipient preview')
+      } finally {
+        if (active) setLoading(false)
+      }
+    }
+    void loadPreview()
+    return () => { active = false }
+  }, [])
+
+  const allStages: Stage[] = data?.stages || []
+  const visibleStages = showPublishedOnly
+    ? allStages.filter(stage => ['active', 'completed'].includes(stage.status))
+    : allStages
+  const selectedStage = allStages.find(stage => stage._id === selectedStageId)
+
+  function previewFullJourney() {
+    setShowPublishedOnly(false)
+    setSelectedStageId(allStages.find(stage => stage.status === 'active')?._id || allStages[0]?._id || '')
+    document.getElementById('recipient-preview-full')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  function viewPublishedJourney() {
+    const publishedStages = allStages.filter(stage => ['active', 'completed'].includes(stage.status))
+    setShowPublishedOnly(true)
+    setSelectedStageId(publishedStages[0]?._id || '')
+  }
+
+  async function copyPreviewLink() {
+    try {
+      await navigator.clipboard.writeText(window.location.href)
+      setError('')
+    } catch {
+      setError('Could not copy the preview link. Copy the address from the browser bar.')
+    }
+  }
+
+  return <main className="recipient-preview-page">
+    <div className="preview-page-heading">
+      <div><span className="eyebrow">ADMIN · RECIPIENT EXPERIENCE</span><h1>Surprise Experience</h1></div>
+      <Link className="small-button" to="/admin">Back to Admin Dashboard</Link>
+    </div>
+    <div className="preview-mode-banner" role="status"><b>PREVIEW MODE</b> · This is read-only. It does not record scans, claim invitations, or write recipient progress.</div>
+    <div className="preview-toolbar" aria-label="Recipient preview controls">
+      <button className="small-button" onClick={previewFullJourney}>Preview Full Journey</button>
+      <button className="small-button" onClick={viewPublishedJourney}>View Published Journey</button>
+      <label className="preview-chapter-picker">Preview Individual Chapters
+        <select value={selectedStageId} onChange={event => setSelectedStageId(event.target.value)} disabled={!visibleStages.length}>
+          {visibleStages.map(stage => <option key={stage._id} value={stage._id}>Chapter {String(stage.number).padStart(2, '0')} · {stage.title || 'Locked surprise'}</option>)}
+        </select>
+      </label>
+      <div className="preview-device-controls" aria-label="Preview viewport">
+        <button className={viewport === 'desktop' ? 'active' : ''} onClick={() => setViewport('desktop')}>Desktop</button>
+        <button className={viewport === 'mobile' ? 'active' : ''} onClick={() => setViewport('mobile')}>Check Recipient View on Mobile</button>
+      </div>
+      <button className="small-button" onClick={copyPreviewLink}>Copy Preview URL</button>
+    </div>
+    {error && <div className="notice" role="alert">{error}</div>}
+    {loading && <p className="empty-state">Loading saved journey content…</p>}
+    {data && <div className={`recipient-preview-frame ${viewport}`} id="recipient-preview-full">
+      <div className="recipient-preview-content">
+        <header className="recipient-heading">
+          <span className="eyebrow">YOUR JOURNEY · PREVIEW</span>
+          <h1>Welcome, {data.journey.recipientName}.</h1>
+          <p>{data.journey.title}</p>
+        </header>
+        {data.journey.settings?.welcomeVideoUrl && <section className="welcome-video"><span className="eyebrow">A MESSAGE FOR YOU</span><video src={data.journey.settings.welcomeVideoUrl} controls playsInline /></section>}
+        <section className="journey-progress" aria-label="Journey progress preview"><span>Journey progress</span><div><i style={{ width: '0%' }} /></div><b>0%</b></section>
+        <section className="preview-stage-grid" aria-label="Journey chapters">
+          {visibleStages.map(stage => {
+            const locked = !['active', 'completed'].includes(stage.status)
+            return <button className={`memory-card ${locked ? 'locked' : stage.status} ${selectedStageId === stage._id ? 'selected' : ''}`} key={stage._id} onClick={() => setSelectedStageId(stage._id)} aria-pressed={selectedStageId === stage._id}>
+              <div className="card-art" style={stage.coverImageUrl ? { backgroundImage: `linear-gradient(0deg,rgba(0,0,0,.4),rgba(0,0,0,.08)),url("${stage.coverImageUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}>
+                <span>{String(stage.number).padStart(2, '0')}</span>{locked && <LockKeyhole />}
+              </div>
+              <div className="card-copy"><span>CHAPTER {String(stage.number).padStart(2, '0')} · {locked ? 'LOCKED' : stage.status.toUpperCase()}</span><h2>{stage.title || 'A surprise is waiting'}</h2><p>{stage.subtitle || (locked ? 'A little surprise is waiting to be unlocked.' : '')}</p></div>
+            </button>
+          })}
+        </section>
+        {!visibleStages.length && <p className="empty-state">There are no published chapters to preview yet.</p>}
+        {selectedStage && <section className="preview-stage-detail" aria-live="polite">
+          <span className="eyebrow">CHAPTER {String(selectedStage.number).padStart(2, '0')} · {['active', 'completed'].includes(selectedStage.status) ? 'PUBLISHED PREVIEW' : 'LOCKED PREVIEW'}</span>
+          <h2>{selectedStage.title || 'A surprise is waiting'}</h2>
+          {selectedStage.status === 'locked' || selectedStage.status === 'draft'
+            ? <p className="locked-preview-note">The next surprise is waiting to be unlocked. Only the backend can make this chapter available to the recipient.</p>
+            : null}
+          {selectedStage.subtitle && <p className="stage-subtitle">{selectedStage.subtitle}</p>}
+          {selectedStage.description && <p className="stage-intro">{selectedStage.description}</p>}
+          {selectedStage.instructions && <section className="stage-instructions"><b>Instructions</b><p>{selectedStage.instructions}</p></section>}
+          {selectedStage.coverImageUrl && <img className="preview-image" src={selectedStage.coverImageUrl} alt="Chapter cover" />}
+          {selectedStage.flyerUrl && <img className="preview-image" src={selectedStage.flyerUrl} alt="Chapter flyer" />}
+          {selectedStage.instructionVideoUrl && <video className="preview-image" src={selectedStage.instructionVideoUrl} controls playsInline />}
+          {selectedStage.letter?.heading && <section className="letter-card"><h3>{selectedStage.letter.heading}</h3>{selectedStage.letter.imageUrl && <img className="letter-illustration" src={selectedStage.letter.imageUrl} alt="Letter illustration" />}{selectedStage.letter.paragraphs?.map((paragraph: string, index: number) => <p key={index}>{paragraph}</p>)}</section>}
+          {selectedStage.quiz?.questions?.length ? <section className="quiz-area"><h3>Chapter quiz</h3>{selectedStage.quiz.questions.map((question: any, index: number) => <p key={index}>{index + 1}. {question.prompt}</p>)}</section> : null}
+          {(selectedStage.requiredUploads || selectedStage.participantRequirement) ? <p className="preview-requirements">{selectedStage.requiredUploads || 0} recipient uploads · {selectedStage.participantRequirement || 0} approved family participants</p> : null}
+          {selectedStage.completionMessage && <section className="completed-note"><b>Completion message</b><p>{selectedStage.completionMessage}</p></section>}
+        </section>}
+        <section className="preview-final-reveal">
+          <span className="eyebrow">FINAL REVEAL</span>
+          {data.finalReveal?.available && data.finalReveal?.published ? <>
+            <h2>{data.finalReveal.title || 'A moment made just for you'}</h2>
+            {data.finalReveal.openingMessage && <p>{data.finalReveal.openingMessage}</p>}
+            {data.finalReveal.video?.secureUrl && <video src={data.finalReveal.video.secureUrl} controls playsInline />}
+            {data.finalReveal.endingMessage && <p>{data.finalReveal.endingMessage}</p>}
+          </> : <p>The final surprise remains locked until the backend’s completion conditions are met and the creator publishes it.</p>}
+        </section>
+      </div>
+    </div>}
+  </main>
+}
+
+function RecipientHelp({ journeyId, stages }: { journeyId: string; stages: Stage[] }) {
+  const [conversation, setConversation] = useState<any>(null)
+  const [message, setMessage] = useState('')
+  const [stageId, setStageId] = useState<string | null>(null)
+  const [file, setFile] = useState<File | null>(null)
+  const [attachment, setAttachment] = useState<MediaAsset | null>(null)
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const availableStages = stages.filter(stage => ['active', 'completed'].includes(stage.status))
+  const selectedStageId = stageId === null
+    ? availableStages.find(stage => stage.status === 'active')?._id || availableStages[0]?._id || ''
+    : stageId
+
+  useEffect(() => {
+    let active = true
+    api.get('/recipient/help')
+      .then(({ data }) => {
+        if (active) { setConversation(data.conversation); setError('') }
+      })
+      .catch((requestError: any) => {
+        if (active) setError(operationFailure(requestError, 'Load help conversation', 'Reload the journey or sign in again before sending another message.'))
+      })
+    return () => { active = false }
+  }, [])
+
+  async function sendMessage(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!message.trim()) return
+    setBusy(true)
+    setError('')
+    try {
+      let uploadedAttachment = attachment
+      if (file && !uploadedAttachment) {
+        if (!selectedStageId) throw new Error('Choose an available chapter before attaching an image.')
+        if (file.size > 10 * 1024 * 1024) throw new Error('Help attachments must be 10 MB or smaller.')
+        if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) throw new Error('Choose a JPG, PNG, or WebP image for the attachment.')
+        setUploadProgress(0)
+        uploadedAttachment = await uploadToCloudinary(
+          file, selectedStageId, journeyId, setUploadProgress, () => {}, 'recipient', 'help-attachment'
+        )
+        setAttachment(uploadedAttachment)
+        setFile(null)
+      }
+      const { data } = await api.post('/recipient/help', {
+        message: message.trim(),
+        ...(selectedStageId ? { stageId: selectedStageId } : {}),
+        ...(uploadedAttachment?._id ? { attachmentId: uploadedAttachment._id } : {})
+      })
+      setConversation(data.conversation)
+      setMessage('')
+      setAttachment(null)
+      setFile(null)
+    } catch (requestError: any) {
+      setError(operationFailure(requestError, 'Send help message', 'Your draft is still here. Check the message and connection before retrying.'))
+    } finally { setBusy(false); setUploadProgress(null) }
+  }
+
+  return <section className="panel recipient-help-panel" id="help-request">
+    <div className="panel-heading"><div><span>PRIVATE SUPPORT</span><h2>I Need a Little Help</h2></div><small>{conversation?.status === 'resolved' ? 'Resolved' : conversation ? 'Conversation open' : 'Private to your creator'}</small></div>
+    <p className="film-note">Ask a question about a chapter or tell your creator what went wrong. Only you and your creator can see this conversation.</p>
+    {error && <p className="error" role="alert">{error}</p>}
+    {conversation?.messages?.length ? <div className="help-thread recipient-help-thread">{conversation.messages.map((item: any) => <article className={`help-message ${item.senderRole}`} key={item._id}>
+      <b>{item.senderRole === 'admin' ? 'Your creator' : 'You'}</b>
+      {item.stage && <small>Chapter {String(item.stage.number).padStart(2, '0')} · {item.stage.title}</small>}
+      <p>{item.body}</p>
+      {item.attachment?.secureUrl && <a href={item.attachment.secureUrl} target="_blank" rel="noreferrer"><img src={item.attachment.secureUrl} alt="Your private help attachment" /></a>}
+      <time>{new Date(item.createdAt).toLocaleString()}</time>
+    </article>)}</div> : <p className="empty-state">If you get stuck, send a private message and your creator can help.</p>}
+    <form className="recipient-help-form" onSubmit={sendMessage}>
+      <label>Chapter reference<select value={selectedStageId} onChange={event => setStageId(event.target.value)}><option value="">Journey-wide question</option>{availableStages.map(stage => <option value={stage._id} key={stage._id}>Chapter {String(stage.number).padStart(2, '0')} · {stage.title}</option>)}</select></label>
+      <label>Your message<textarea value={message} onChange={event => setMessage(event.target.value)} maxLength={2000} required placeholder="Tell your creator what you need help with..." /></label>
+      <label className="help-attachment-picker">Optional image attachment<input type="file" accept="image/jpeg,image/png,image/webp" onChange={event => { setFile(event.target.files?.[0] || null); setAttachment(null) }} disabled={busy} /></label>
+      {file && <small>{file.name} · upload is private and limited to 10 MB</small>}
+      {attachment && <small>Private attachment ready: {attachment.title || 'image'}</small>}
+      {uploadProgress !== null && <small>Uploading securely: {uploadProgress}%</small>}
+      <button className="gold-button" type="submit" disabled={busy || !message.trim()}>{busy ? 'Sending securely…' : 'Send private message'}</button>
+    </form>
+  </section>
 }
 
 function Recipient() {
@@ -1241,6 +1905,7 @@ function Recipient() {
       </motion.article>)}</section> : <p className="empty-state recipient-empty">Your creator is still preparing the chapters.</p>}
       {data.journey.finalRevealAvailable && <section className="final-reveal-invitation"><span className="eyebrow">A PRIVATE MOMENT, JUST FOR YOU</span><h2>Your final reveal is ready.</h2><Link className="gold-button" to="/recipient/final-reveal">Open your film <ArrowRight size={17} /></Link></section>}
       <MemoryGallery />
+      <RecipientHelp journeyId={data.journey._id} stages={stages} />
     </>}
     {selectedStage && data?.journey && <StageExperience stage={selectedStage} journeyId={data.journey._id} onClose={() => setSelectedStage(null)} onRefresh={refresh} />}
   </>
@@ -1405,9 +2070,11 @@ export default function App() {
       <span className="floating-petal petal-five" />
     </div>
     <BrowserRouter><Routes>
-    <Route path="/" element={<Landing />} /><Route path="/login" element={<Login />} /><Route path="/forgot-password" element={<ForgotPassword />} /><Route path="/reset-password" element={<ResetPassword />} /><Route path="/setup" element={<SetupAdmin />} /><Route path="/invite/:token" element={<Invite />} />
+    <Route path="/" element={<Landing />} /><Route path="/login" element={<Login />} /><Route path="/forgot-password" element={<ForgotPassword />} /><Route path="/reset-password" element={<ResetPassword />} /><Route path="/setup" element={<SetupAdmin />} /><Route path="/invite/:token" element={<Invite />} /><Route path="/journey/:token" element={<Invite />} />
     <Route path="/admin" element={<Protected role="admin"><Admin /></Protected>} />
+    <Route path="/admin/preview" element={<Protected role="admin"><RecipientPreview /></Protected>} />
     <Route path="/recipient" element={<Protected role="recipient"><Recipient /></Protected>} />
+    <Route path="/recipient/letter/:stageId" element={<Protected role="recipient"><RecipientLetterPage /></Protected>} />
     <Route path="/recipient/final-reveal" element={<Protected role="recipient"><FinalReveal /></Protected>} />
     <Route path="*" element={<Navigate to="/" replace />} />
     </Routes></BrowserRouter>
