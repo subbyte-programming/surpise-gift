@@ -9,13 +9,14 @@ const crypto = require('crypto');
 const qrcode = require('qrcode');
 const cloudinary = require('cloudinary').v2;
 const { enqueuePasswordReset, processNextPasswordResetJob } = require('./password-reset-queue');
-const { createPrivateMediaUrl, getAssetFormat, getPrivateMediaTtl, reconfirmPrivateMediaFormat } = require('./media-delivery');
+const { createPrivateMediaUrl, getPrivateMediaTtl, hasAssetFormat, reconfirmPrivateMediaFormat } = require('./media-delivery');
 const auth = require('./middleware/auth');
 const { getJwtSecret } = require('./middleware/auth');
 const { connectDatabase } = require('./config/db');
 const { User, Journey, Stage, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery } = require('./models');
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(helmet({
   crossOriginResourcePolicy: false,
   contentSecurityPolicy: {
@@ -54,16 +55,18 @@ app.use((req, res, next) => {
   if (!origin || !allowedOrigins.includes(origin)) return res.status(403).json({ message: 'Request origin is not allowed' });
   next();
 });
-app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 20 }));
-const loginRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false });
-const passwordResetRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
-const helpMessageRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false });
+const { ipKeyGenerator } = rateLimit;
+const clientIpKeyGenerator = request => ipKeyGenerator(request.ip || request.socket?.remoteAddress || 'unknown');
+app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, keyGenerator: clientIpKeyGenerator }));
+const loginRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false, keyGenerator: clientIpKeyGenerator });
+const passwordResetRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false, keyGenerator: clientIpKeyGenerator });
+const helpMessageRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false, keyGenerator: clientIpKeyGenerator });
 app.use('/api/auth/forgot-password', passwordResetRateLimit);
 app.use('/api/auth/reset-password', passwordResetRateLimit);
-app.use('/api/invitations', rateLimit({ windowMs: 15 * 60 * 1000, limit: 8 }));
-app.use('/api/recipient/upload', rateLimit({ windowMs: 60 * 60 * 1000, limit: 30 }));
-const giftDiscoveryRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 15, standardHeaders: true, legacyHeaders: false });
-const giftUploadRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false });
+app.use('/api/invitations', rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, keyGenerator: clientIpKeyGenerator }));
+app.use('/api/recipient/upload', rateLimit({ windowMs: 60 * 60 * 1000, limit: 30, keyGenerator: clientIpKeyGenerator }));
+const giftDiscoveryRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 15, standardHeaders: true, legacyHeaders: false, keyGenerator: clientIpKeyGenerator });
+const giftUploadRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false, keyGenerator: clientIpKeyGenerator });
 app.use(async (req, res, next) => {
   if (!process.env.MONGODB_URI || req.path === '/api/health' || !req.path.startsWith('/api/')) return next();
   try {
@@ -88,14 +91,22 @@ async function getRecipientJourneySession(userId) {
   return JourneySession.findOne({ recipient: userId, verifiedAt: { $exists: true } }).sort({ verifiedAt: -1 });
 }
 
-async function getRecipientStage(userId, stageId, requireActive = false) {
+async function getRecipientStage(userId, stageId, requireActive = false, { populateMedia = false } = {}) {
   const session = await getRecipientJourneySession(userId);
   if (!session) return { error: 'Verified journey access is required' };
   const journey = await Journey.findById(session.journey).select('status');
   if (!journey || journey.status !== 'active') return { error: 'Journey is not currently active' };
   const query = { _id: stageId, journey: session.journey };
   if (requireActive) query.status = 'active';
-  const stage = await Stage.findOne(query);
+  let stageQuery = Stage.findOne(query);
+  if (populateMedia) {
+    stageQuery = stageQuery
+      .populate('instructionMedia')
+      .populate('coverMedia')
+      .populate('flyerMedia')
+      .populate('letter.imageMedia');
+  }
+  const stage = await stageQuery;
   if (!stage) return { error: 'Stage is not available in this journey' };
   return { session, stage };
 }
@@ -172,14 +183,13 @@ function mediaForResponse(asset) {
 }
 
 async function ensurePrivateMediaFormat(asset) {
-  let format;
-  try {
-    format = getAssetFormat(asset);
-  } catch (error) {
-    if (error.code !== 'PRIVATE_MEDIA_FORMAT') throw error;
+  const storedCloudinaryPublicId = asset.cloudinaryPublicId;
+  const hadCloudinaryPublicId = typeof storedCloudinaryPublicId === 'string' && storedCloudinaryPublicId.trim().length > 0;
+  let format = asset.format;
+  if (!hasAssetFormat(asset) || !hadCloudinaryPublicId) {
     format = await reconfirmPrivateMediaFormat(asset);
   }
-  if (asset.format === format) return;
+  if (asset.format === format && hadCloudinaryPublicId) return;
   if (!asset._id) {
     const error = new Error('Private media format could not be saved');
     error.code = 'PRIVATE_MEDIA_METADATA_SAVE';
@@ -188,9 +198,12 @@ async function ensurePrivateMediaFormat(asset) {
 
   let update;
   try {
+    const filter = { _id: asset._id };
+    if (hadCloudinaryPublicId || storedCloudinaryPublicId) filter.cloudinaryPublicId = storedCloudinaryPublicId;
+    else filter.cloudinaryPublicId = { $in: [null, ''] };
     update = await MediaAsset.updateOne(
-      { _id: asset._id, cloudinaryPublicId: asset.cloudinaryPublicId },
-      { $set: { format } }
+      filter,
+      { $set: { format, cloudinaryPublicId: asset.cloudinaryPublicId } }
     );
   } catch (saveError) {
     console.error('Private media format metadata update failed', saveError.code || 'DATABASE_ERROR');
@@ -1824,10 +1837,11 @@ app.get('/api/recipient/stages/:stageId', auth('recipient'), async (req, res) =>
     const stage = demo.stages.find(item => item._id === req.params.stageId);
     return stage ? res.json({ stage }) : res.status(404).json({ message: 'Stage not found' });
   }
-  const access = await getRecipientStage(req.user.id, req.params.stageId);
+  const access = await getRecipientStage(req.user.id, req.params.stageId, false, { populateMedia: true });
   if (access.error) return res.status(403).json({ message: access.error });
   const { stage, session } = access;
   if (!['active', 'completed'].includes(stage.status)) return res.status(403).json({ message: 'This chapter is still locked' });
+  await ensurePrivateMediaFormats([stage.instructionMedia, stage.coverMedia, stage.flyerMedia, stage.letter?.imageMedia]);
   const [letterProgress, participantCount, participants, submission, latestAttempt] = await Promise.all([
     LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }),
     FamilyParticipant.countDocuments({ journey: session.journey, stage: stage._id, status: 'approved' }),

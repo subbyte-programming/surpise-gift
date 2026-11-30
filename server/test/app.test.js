@@ -12,6 +12,28 @@ test('health endpoint is available', async () => {
   assert.equal(response.body.status, 'ok');
 });
 
+test('rate limiters use the trusted proxy IP and tolerate Forwarded headers', async () => {
+  assert.equal(app.get('trust proxy'), 1);
+
+  const forwardedOnly = await request(app)
+    .get('/api/auth/me')
+    .set('Forwarded', 'for=198.51.100.1;proto=https');
+  assert.equal(forwardedOnly.status, 401);
+
+  const clientIp = '198.51.100.231';
+  const firstRequest = await request(app).get('/api/auth/me').set('X-Forwarded-For', clientIp);
+  const otherClient = await request(app).get('/api/auth/me').set('X-Forwarded-For', '198.51.100.232');
+  assert.equal(firstRequest.status, 401);
+  assert.equal(otherClient.status, 401);
+
+  for (let attempt = 0; attempt < 19; attempt += 1) {
+    const response = await request(app).get('/api/auth/me').set('X-Forwarded-For', clientIp);
+    assert.equal(response.status, 401);
+  }
+  const limited = await request(app).get('/api/auth/me').set('X-Forwarded-For', clientIp);
+  assert.equal(limited.status, 429);
+});
+
 test('database diagnostics are limited to local development', async () => {
   const previousNodeEnv = process.env.NODE_ENV;
   const previousVercel = process.env.VERCEL;

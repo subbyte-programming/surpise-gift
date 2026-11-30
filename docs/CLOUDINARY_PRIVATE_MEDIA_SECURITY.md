@@ -4,7 +4,7 @@
 
 All private media uses Cloudinary `authenticated` delivery. After the API verifies role, journey, ownership, approval, and purpose, it generates a download URL with the installed Cloudinary SDK's `utils.private_download_url(...)` and `expires_at`. The default lifetime is 1,800 seconds; `PRIVATE_MEDIA_URL_TTL_SECONDS` accepts 60–3,600 seconds. API responses use `Cache-Control: private, no-store`. New media uploads store the Cloudinary public ID and format, not a long-lived delivery URL.
 
-If Cloudinary credentials, media format, or a valid TTL are unavailable, delivery returns a configuration error; it never falls back to the stored legacy URL. Old `MediaAsset.secureUrl` values are used only to infer a missing file extension for legacy records, not returned directly.
+If Cloudinary credentials, media format, public ID, or a valid TTL are unavailable, delivery fails closed; it never returns the stored legacy URL. When a format or public ID is missing, a legacy `MediaAsset.secureUrl` is only used to infer candidate metadata from a canonical HTTPS Cloudinary URL for the configured cloud and resource type. The Admin API must confirm the exact authenticated asset before the recovered format or public ID is saved.
 
 ### `CLOUDINARY_AUTH_TOKEN_KEY`
 
