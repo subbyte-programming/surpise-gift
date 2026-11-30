@@ -2238,7 +2238,7 @@ app.get('/api/admin/submissions', auth('admin'), async (_req, res) => {
   const journeys = await Journey.find({ admin: _req.user.id }).select('_id');
   const submissions = await Submission.find({ journey: { $in: journeys.map(journey => journey._id) } }).sort({ updatedAt: -1 }).populate('stage', 'number title').populate('recipient', 'name email');
   const mediaIds = [...new Set(submissions.flatMap(submission => submission.media))];
-  const mediaAssets = await MediaAsset.find({ _id: { $in: mediaIds }, journey: { $in: journeys.map(journey => journey._id) } }).select('title description resourceType secureUrl cloudinaryPublicId approvalStatus stage');
+  const mediaAssets = await MediaAsset.find({ _id: { $in: mediaIds }, journey: { $in: journeys.map(journey => journey._id) } }).select('title description format resourceType secureUrl cloudinaryPublicId approvalStatus stage');
   const mediaById = new Map(mediaAssets.map(asset => [String(asset._id), asset]));
   const result = submissions.map(submission => ({ ...submission.toObject(), media: submission.media.map(id => mediaById.get(String(id))).filter(Boolean).map(mediaForResponse) }));
   res.json({ submissions: result });
@@ -2247,7 +2247,7 @@ app.get('/api/admin/submissions', auth('admin'), async (_req, res) => {
 app.get('/api/admin/participants', auth('admin'), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.json({ participants: [] });
   const journeys = await Journey.find({ admin: req.user.id }).select('_id');
-  const participants = await FamilyParticipant.find({ journey: { $in: journeys.map(journey => journey._id) } }).sort({ createdAt: -1 }).populate('stage', 'number title').populate('journey', 'title').populate('mediaAssets', 'title resourceType secureUrl cloudinaryPublicId approvalStatus');
+  const participants = await FamilyParticipant.find({ journey: { $in: journeys.map(journey => journey._id) } }).sort({ createdAt: -1 }).populate('stage', 'number title').populate('journey', 'title').populate('mediaAssets', 'title format resourceType secureUrl cloudinaryPublicId approvalStatus');
   res.json({ participants: participants.map(participant => {
     const result = participant.toObject();
     result.mediaAssets = (result.mediaAssets || []).map(mediaForResponse);
@@ -2445,7 +2445,7 @@ app.get('/api/admin/final-film/:journeyId', auth('admin'), async (req, res) => {
   if (!journey) return res.status(404).json({ message: 'Journey not found' });
   const [film, mediaDocs] = await Promise.all([
     FinalFilm.findOne({ journey: journey._id }),
-    MediaAsset.find({ journey: journey._id, approvalStatus: 'approved', purpose: { $ne: 'final-film' } }).sort({ createdAt: 1 }).select('title description resourceType secureUrl cloudinaryPublicId stage purpose durationSeconds createdAt').populate('stage', 'number title')
+    MediaAsset.find({ journey: journey._id, approvalStatus: 'approved', purpose: { $ne: 'final-film' } }).sort({ createdAt: 1 }).select('title description format resourceType secureUrl cloudinaryPublicId stage purpose durationSeconds createdAt').populate('stage', 'number title')
   ]);
   const approvedMedia = mediaDocs.map(mediaForResponse);
   const renderedMedia = film?.renderedAsset?.mediaAsset
