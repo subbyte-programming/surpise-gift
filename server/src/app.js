@@ -9,7 +9,7 @@ const crypto = require('crypto');
 const qrcode = require('qrcode');
 const cloudinary = require('cloudinary').v2;
 const { enqueuePasswordReset, processNextPasswordResetJob } = require('./password-reset-queue');
-const { createPrivateMediaUrl, getPrivateMediaTtl } = require('./media-delivery');
+const { createPrivateMediaUrl, getAssetFormat, getPrivateMediaTtl, reconfirmPrivateMediaFormat } = require('./media-delivery');
 const auth = require('./middleware/auth');
 const { getJwtSecret } = require('./middleware/auth');
 const { connectDatabase } = require('./config/db');
@@ -171,6 +171,55 @@ function mediaForResponse(asset) {
   return result;
 }
 
+async function ensurePrivateMediaFormat(asset) {
+  let format;
+  try {
+    format = getAssetFormat(asset);
+  } catch (error) {
+    if (error.code !== 'PRIVATE_MEDIA_FORMAT') throw error;
+    format = await reconfirmPrivateMediaFormat(asset);
+  }
+  if (asset.format === format) return;
+  if (!asset._id) {
+    const error = new Error('Private media format could not be saved');
+    error.code = 'PRIVATE_MEDIA_METADATA_SAVE';
+    throw error;
+  }
+
+  let update;
+  try {
+    update = await MediaAsset.updateOne(
+      { _id: asset._id, cloudinaryPublicId: asset.cloudinaryPublicId },
+      { $set: { format } }
+    );
+  } catch (saveError) {
+    console.error('Private media format metadata update failed', saveError.code || 'DATABASE_ERROR');
+    const error = new Error('Cloudinary confirmed the asset, but its format metadata could not be saved');
+    error.code = 'PRIVATE_MEDIA_METADATA_SAVE';
+    throw error;
+  }
+  if (!update.matchedCount) {
+    const error = new Error('Private media asset changed while its format was being confirmed');
+    error.code = 'PRIVATE_MEDIA_FORMAT';
+    throw error;
+  }
+  asset.format = format;
+}
+
+async function ensurePrivateMediaFormats(assets) {
+  const mediaById = new Map();
+  for (const asset of assets.filter(item => item?._id)) {
+    const key = String(asset._id);
+    const references = mediaById.get(key) || [];
+    references.push(asset);
+    mediaById.set(key, references);
+  }
+  await Promise.all([...mediaById.values()].map(async references => {
+    await ensurePrivateMediaFormat(references[0]);
+    for (const asset of references.slice(1)) asset.format = references[0].format;
+  }));
+}
+
 function helpConversationForResponse(conversation, includeRecipient = false) {
   const result = conversation.toObject ? conversation.toObject() : conversation;
   return {
@@ -311,6 +360,7 @@ async function serializeRecipientGiftHunt(context) {
   const media = mediaIds.length
     ? await MediaAsset.find({ _id: { $in: mediaIds }, journey: hunt.journey }).select('+secureUrl format journey giftItem giftNote owner purpose resourceType cloudinaryPublicId title approvalStatus')
     : [];
+  await ensurePrivateMediaFormats(media);
   const mediaById = new Map(media.map(asset => [String(asset._id), asset]));
   const resultGifts = visibleGifts.map(gift => {
     const giftId = String(gift._id);
@@ -1687,6 +1737,10 @@ app.get('/api/recipient/journey', auth('recipient'), async (req, res) => {
   ]);
   if (!journey) return res.status(404).json({ message: 'Journey not found' });
   if (journey.status !== 'active') return res.status(403).json({ message: 'This journey is currently unavailable' });
+  const stageMedia = stages
+    .filter(stage => !['locked', 'draft'].includes(stage.status))
+    .flatMap(stage => [stage.instructionMedia, stage.coverMedia, stage.flyerMedia, stage.letter?.imageMedia]);
+  await ensurePrivateMediaFormats([journey.settings?.welcomeMedia, ...stageMedia]);
   const journeyData = journey.toObject();
   if (journeyData.settings?.welcomeMedia) {
     journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
@@ -2040,6 +2094,7 @@ app.get('/api/recipient/gallery', auth('recipient'), async (req, res) => {
     });
     if (finalVideo) media.push(finalVideo);
   }
+  await ensurePrivateMediaFormats(media);
   res.json({ media: media.map(mediaForResponse) });
 });
 
@@ -2060,6 +2115,7 @@ app.get('/api/recipient/media/:mediaId/download', auth('recipient'), async (req,
     ]
   });
   if (!asset) return res.status(403).json({ message: 'This approved memory is not available for download' });
+  await ensurePrivateMediaFormats([asset]);
   res.redirect(302, getAttachmentDeliveryUrl(asset));
 });
 
@@ -2083,6 +2139,7 @@ app.get('/api/recipient/help', auth('recipient'), async (req, res) => {
     { path: 'messages.attachment' },
     { path: 'resolvedBy', select: 'name' }
   ]);
+  await ensurePrivateMediaFormats(conversation.messages.map(message => message.attachment));
   res.json({ conversation: helpConversationForResponse(conversation) });
 });
 
@@ -2147,6 +2204,7 @@ app.post('/api/recipient/help', auth('recipient'), helpMessageRateLimit, async (
     { path: 'messages.attachment' },
     { path: 'resolvedBy', select: 'name' }
   ]);
+  await ensurePrivateMediaFormats(conversation.messages.map(item => item.attachment));
   res.status(201).json({ conversation: helpConversationForResponse(conversation) });
 });
 
@@ -2482,6 +2540,7 @@ app.get('/api/recipient/final-film', auth('recipient'), async (req, res) => {
     approvalStatus: 'approved'
   });
   if (!renderedMedia) return res.status(404).json({ message: 'The published final video is unavailable' });
+  await ensurePrivateMediaFormats([renderedMedia]);
   const safeFilm = film.toObject();
   safeFilm.renderedAsset = {
     secureUrl: mediaForResponse(renderedMedia).secureUrl,
@@ -2491,6 +2550,7 @@ app.get('/api/recipient/final-film', auth('recipient'), async (req, res) => {
   safeFilm.timeline = await Promise.all(safeFilm.timeline.map(async item => {
     if (!item.mediaAsset) return item;
     const asset = await MediaAsset.findOne({ _id: item.mediaAsset._id || item.mediaAsset, journey: session.journey, approvalStatus: 'approved' });
+    if (asset) await ensurePrivateMediaFormats([asset]);
     return { ...item, mediaAsset: asset ? mediaForResponse(asset) : null };
   }));
   res.json({ film: safeFilm });
@@ -2609,7 +2669,13 @@ app.use((err, req, res, next) => {
     return res.status(503).json({ message: 'Private media is unavailable. Configure Cloudinary credentials and a valid PRIVATE_MEDIA_URL_TTL_SECONDS value.' });
   }
   if (err.code === 'PRIVATE_MEDIA_FORMAT') {
-    return res.status(503).json({ message: 'Private media is unavailable because its format is missing. Reconfirm the asset with Cloudinary.' });
+    return res.status(503).json({ message: 'This private media could not be confirmed in Cloudinary. Please ask the creator to reconfirm or re-upload it.' });
+  }
+  if (err.code === 'PRIVATE_MEDIA_RECONFIRMATION_FAILED') {
+    return res.status(503).json({ message: 'Cloudinary could not verify this private media. Retry is safe; if the error persists, ask the creator to check Cloudinary settings. The file was not changed.' });
+  }
+  if (err.code === 'PRIVATE_MEDIA_METADATA_SAVE') {
+    return res.status(503).json({ message: 'Cloudinary confirmed the media, but its format could not be saved. Please try again; the file was not changed.' });
   }
   const status = err.status || 500;
   if (status >= 500) {
