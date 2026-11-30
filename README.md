@@ -22,6 +22,8 @@ A private, mobile-first MERN surprise experience for a remotely invited recipien
 
 After setup, sign in at `/login`. The forgot-password flow requires a configured SMTP sender; see [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md#password-recovery-email). Check SMTP connectivity without sending an email using `npm run smtp:check --prefix server`.
 
+To run a second, loopback-only frontend at `http://127.0.0.1:5175` alongside port 5173, run `npm run dev:5175 --prefix client`. Opening `/admin` without an authenticated admin session correctly redirects to `/login`.
+
 The server exposes demo-mode data only for local development when MongoDB is not configured. Production auth fails closed when MongoDB or the JWT secret is unavailable.
 
 ## Project status

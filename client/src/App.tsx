@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion'
-import { ArrowRight, Bell, ChevronDown, FileUp, Film, Heart, Image, LockKeyhole, Menu, Play, Search, Sparkles, Sun, Upload, X } from 'lucide-react'
+import { ArrowRight, Bell, ChevronDown, Eye, EyeOff, FileUp, Film, Heart, Image, LockKeyhole, Menu, Play, Search, Sparkles, Sun, Upload, X } from 'lucide-react'
 import './App.css'
 import { AdminGiftHunt, RecipientGiftHunt } from './GiftHunt'
 import { api, apiBaseUrl } from './api'
@@ -70,8 +70,8 @@ function uploadToCloudinary(file: File, stageId: string, journeyId: string, onPr
   })
 }
 
-function Brand({ compact = false }: { compact?: boolean }) {
-  return <Link className="brand" to="/"><span className="brand-mark"><img src="/arisha-new-year-logo.jpg" alt="" /></span>{!compact && <span>The Secret Journey</span>}</Link>
+function Brand({ compact = false, onClick }: { compact?: boolean; onClick?: () => void }) {
+  return <Link className="brand" to="/" onClick={onClick}><span className="brand-mark"><img src="/arisha-new-year-logo.jpg" alt="" /></span>{!compact && <span>The Secret Journey</span>}</Link>
 }
 
 function scrollToHash(event: React.MouseEvent<HTMLAnchorElement>, section: string) {
@@ -230,6 +230,7 @@ function Landing() {
 function Login() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const navigate = useNavigate()
@@ -251,7 +252,7 @@ function Login() {
         <Brand /><span className="eyebrow">PRIVATE ACCESS</span>
         <h2>Welcome back</h2>
         <label>Email<input type="email" autoComplete="email" maxLength={254} value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com" required /></label>
-        <label>Password<input type="password" autoComplete="current-password" maxLength={72} value={password} onChange={e => setPassword(e.target.value)} placeholder="Your password" required /></label>
+        <label>Password<span className="auth-password-wrap"><input className="auth-password-input" type={showPassword ? 'text' : 'password'} autoComplete="current-password" maxLength={72} value={password} onChange={e => setPassword(e.target.value)} placeholder="Your password" required /><button className="auth-password-toggle" type="button" aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff size={18} /> : <Eye size={18} />}</button></span></label>
         {error && <p className="error" role="alert">{error}</p>}
         <button className="gold-button full" type="submit" disabled={submitting}>{submitting ? 'Signing in…' : 'Enter'} {!submitting && <ArrowRight size={18} />}</button>
         <div className="auth-links"><Link to="/forgot-password">Forgot password?</Link><Link to="/setup">Initialize the first admin</Link></div>
@@ -436,6 +437,19 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
     const timer = window.setInterval(loadNotifications, 30000)
     return () => window.clearInterval(timer)
   }, [])
+  useEffect(() => {
+    if (!menu) return
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') setMenu(false)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener('keydown', closeOnEscape)
+    }
+  }, [menu])
   async function logout() {
     try { await api.post('/auth/logout'); localStorage.removeItem('sj_user'); localStorage.removeItem('sj_token'); navigate('/login') }
     catch (error: any) { setLogoutError(error.response?.data?.message || 'Could not safely end the session') }
@@ -445,8 +459,9 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
     catch (error: any) { setNotificationError(error.response?.data?.message || 'Could not mark notification as read') }
   }
   return <div className="app-shell">
-    <aside className={menu ? 'sidebar open' : 'sidebar'}>
-      <Brand compact />
+    <aside className={menu ? 'sidebar open' : 'sidebar'} id="primary-navigation" aria-label="Primary navigation">
+      <button className="sidebar-close-button" type="button" aria-label="Close side menu" onClick={() => setMenu(false)}><X size={20} /></button>
+      <Brand compact onClick={() => setMenu(false)} />
       <nav>{user.role === 'admin' ? <>
         <a className={activeSection === 'overview' ? 'active' : ''} href="#overview" onClick={event => navigateSection(event, 'overview')}><span>01</span> Overview</a>
         <a className={activeSection === 'journeys' ? 'active' : ''} href="#journeys" onClick={event => navigateSection(event, 'journeys')}><span>02</span> Journeys &amp; stages</a>
@@ -472,7 +487,7 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
         <button className="small-button" onClick={logout}>Sign out</button>
       </section>}
     </aside>
-    <main className="workspace"><header><button className="menu-button" aria-label={menu ? 'Close navigation' : 'Open navigation'} onClick={() => setMenu(!menu)}>{menu ? <X /> : <Menu />}</button><div className="header-actions"><button className="icon-button" aria-label="Notifications" aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { const opening = !notificationsOpen; setNotificationsOpen(opening); setProfileOpen(false); if (opening) void loadNotifications() }}><Bell size={19} />{notifications.some(item => !item.read) && <i />}</button></div></header>{logoutError && <div className="notice" role="alert">{logoutError}</div>}{notificationsOpen && <div className="notification-popover" id="notification-popover" role="region" aria-label="Notifications"><div className="panel-heading"><div><span>UPDATES</span><h2>Notifications</h2></div><button className="small-button" onClick={() => setNotificationsOpen(false)}>Close</button></div>{notificationError && <p className="error" role="alert">{notificationError}</p>}{notifications.length ? notifications.map(item => <button className={`notification-item ${item.read ? '' : 'unread'}`} key={item._id} onClick={() => markRead(item._id)}><b>{item.title}</b><span>{item.message}</span><small>{new Date(item.createdAt).toLocaleString()}</small></button>) : <p className="empty-state">No notifications yet.</p>}</div>}{children}</main>
+    <main className="workspace"><header><button className="menu-button" aria-label={menu ? 'Close navigation' : 'Open navigation'} aria-expanded={menu} aria-controls="primary-navigation" onClick={() => setMenu(open => !open)}>{menu ? <X /> : <Menu />}</button><div className="header-actions"><button className="icon-button" aria-label="Notifications" aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { const opening = !notificationsOpen; setNotificationsOpen(opening); setProfileOpen(false); if (opening) void loadNotifications() }}><Bell size={19} />{notifications.some(item => !item.read) && <i />}</button></div></header>{menu && <button className="sidebar-backdrop" type="button" aria-label="Dismiss navigation overlay" onClick={() => setMenu(false)} />}{logoutError && <div className="notice" role="alert">{logoutError}</div>}{notificationsOpen && <div className="notification-popover" id="notification-popover" role="region" aria-label="Notifications"><div className="panel-heading"><div><span>UPDATES</span><h2>Notifications</h2></div><button className="small-button" onClick={() => setNotificationsOpen(false)}>Close</button></div>{notificationError && <p className="error" role="alert">{notificationError}</p>}{notifications.length ? notifications.map(item => <button className={`notification-item ${item.read ? '' : 'unread'}`} key={item._id} onClick={() => markRead(item._id)}><b>{item.title}</b><span>{item.message}</span><small>{new Date(item.createdAt).toLocaleString()}</small></button>) : <p className="empty-state">No notifications yet.</p>}</div>}{children}</main>
   </div>
 }
 
@@ -1889,6 +1904,19 @@ function Recipient() {
   const [data, setData] = useState<any>(null)
   const [error, setError] = useState('')
   const [selectedStage, setSelectedStage] = useState<Stage | null>(null)
+  useEffect(() => {
+    if (!selectedStage) return
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') setSelectedStage(null)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener('keydown', closeOnEscape)
+    }
+  }, [selectedStage])
   const refresh = useCallback(async () => {
     try { const { data } = await api.get('/recipient/journey'); setData(data); setError('') }
     catch (err: any) { setData(null); setError(err.response?.data?.message || 'Could not load this journey') }
@@ -2002,6 +2030,12 @@ function MemoryGallery() {
     window.addEventListener('keydown', closeOnEscape)
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [])
+  useEffect(() => {
+    if (!selected) return
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => { document.body.style.overflow = previousOverflow }
+  }, [selected])
   const visibleMedia = useMemo(() => media
     .filter(asset => category === 'All memories' || getMediaCategories(asset).includes(category))
     .filter(asset => `${asset.title || ''} ${asset.description || ''} ${asset.stage?.title || ''}`.toLowerCase().includes(query.trim().toLowerCase()))

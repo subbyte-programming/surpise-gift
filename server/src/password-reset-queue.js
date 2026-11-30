@@ -140,6 +140,22 @@ async function processNextPasswordResetJob({ sendEmail = sendPasswordResetEmail,
 }
 
 function startPasswordResetWorker({ pollIntervalMs = 5000 } = {}) {
+  let mailConfig;
+  try {
+    mailConfig = getPasswordResetMailConfig();
+  } catch (error) {
+    console.error('Password reset worker not started:', error.message);
+    return () => {};
+  }
+  if (!mailConfig) {
+    console.warn('Password reset worker not started: SMTP_NOT_CONFIGURED');
+    return () => {};
+  }
+  if (!getPasswordResetOrigin()) {
+    console.warn('Password reset worker not started: RESET_ORIGIN_NOT_CONFIGURED');
+    return () => {};
+  }
+
   let running = false;
   const timer = setInterval(async () => {
     if (running) return;
