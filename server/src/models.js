@@ -15,6 +15,95 @@ const userSchema = new Schema({
 userSchema.index({ role: 1 }, { unique: true, partialFilterExpression: { role: 'admin' } });
 userSchema.index({ passwordResetTokenHash: 1 }, { unique: true, sparse: true });
 
+const experienceBlockSchema = new Schema({
+  id: { type: String, required: true },
+  type: {
+    type: String,
+    enum: ['letter', 'quiz', 'memory', 'image_gallery', 'video_reveal', 'audio_message', 'secret_message', 'countdown', 'riddle', 'personal_wish', 'family_message', 'timeline', 'hidden_envelope', 'surprise_reveal', 'content', 'celebration'],
+    required: true
+  },
+  title: String,
+  body: String,
+  enabled: Boolean,
+  optional: Boolean
+}, { _id: false });
+
+const stageExperienceSchema = new Schema({
+  theme: { type: String, enum: ['midnight', 'ivory', 'rose', 'lavender'] },
+  accentColor: { type: String, match: /^#[0-9a-f]{6}$/i },
+  typography: { type: String, enum: ['serif', 'sans', 'handwritten'] },
+  transition: { type: String, enum: ['fade', 'dissolve', 'none'] },
+  openingText: String,
+  estimatedMinutes: { type: Number, min: 0 },
+  blocks: [experienceBlockSchema]
+}, { _id: false });
+
+const stageMemorySchema = new Schema({
+  recipientInstructions: String,
+  participantInstructions: String,
+  categories: [{ _id: false, name: { type: String, required: true }, description: String }],
+  minimumPhotos: { type: Number, min: 0 },
+  minimumVideos: { type: Number, min: 0 },
+  maximumParticipants: { type: Number, min: 0 },
+  captionsRequired: Boolean,
+  descriptionsRequired: Boolean,
+  approvalRequired: Boolean,
+  deadline: Date
+}, { _id: false });
+
+const completionRulesSchema = new Schema({
+  requireLetterRead: Boolean,
+  requireQuizPassed: Boolean,
+  requiredUploads: { type: Number, min: 0, max: 20 },
+  minimumApprovedParticipants: { type: Number, min: 0 },
+  requireCreatorApproval: Boolean
+}, { _id: false });
+
+const letterSchema = new Schema({
+  heading: String,
+  paragraphs: [String],
+  image: String,
+  imageMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
+  greeting: String,
+  highlights: [String],
+  quotations: [{ _id: false, text: { type: String, required: true }, attribution: String }],
+  signature: String,
+  closing: String,
+  handwritten: { type: Boolean, default: false },
+  envelope: Schema.Types.Mixed,
+  minimumReadingSeconds: { type: Number, min: 0 },
+  requiredReadingSeconds: { type: Number, default: 20, min: 0 }
+}, { _id: false });
+
+const quizQuestionSchema = new Schema({
+  prompt: String,
+  type: { type: String, match: /^[a-z][a-z0-9_]{0,59}$/i },
+  options: [String],
+  answer: Schema.Types.Mixed,
+  acceptedAnswers: [Schema.Types.Mixed],
+  marks: { type: Number, default: 1 },
+  hint: String,
+  title: String,
+  description: String,
+  explanation: String,
+  difficulty: { type: String, enum: ['easy', 'medium', 'hard'] },
+  timeLimit: { type: Number, min: 0 },
+  feedback: String,
+  gradingMode: { type: String, enum: ['automatic', 'manual'] },
+  requiresManualReview: Boolean
+});
+
+const quizSchema = new Schema({
+  questions: [quizQuestionSchema],
+  passingMarks: Number,
+  maxAttempts: { type: Number, default: 3 },
+  settings: {
+    enableHints: Boolean,
+    shuffleQuestions: Boolean,
+    completionMessage: String
+  }
+}, { _id: false });
+
 const stageSchema = new Schema({
   journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
   number: { type: Number, required: true },
@@ -29,18 +118,11 @@ const stageSchema = new Schema({
   coverMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
   flyerMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
   instructionMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
-  letter: {
-    heading: String,
-    paragraphs: [String],
-    image: String,
-    imageMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
-    requiredReadingSeconds: { type: Number, default: 20 }
-  },
-  quiz: {
-    questions: [{ prompt: String, type: { type: String, enum: ['multiple_choice', 'true_false', 'short_answer'] }, options: [String], answer: Schema.Types.Mixed, marks: { type: Number, default: 1 }, hint: String }],
-    passingMarks: Number,
-    maxAttempts: { type: Number, default: 3 }
-  },
+  letter: letterSchema,
+  quiz: quizSchema,
+  experience: stageExperienceSchema,
+  memory: stageMemorySchema,
+  completionRules: completionRulesSchema,
   requiredUploads: { type: Number, min: 0, max: 20, default: 0 },
   participantRequirement: { type: Number, min: 0, max: 20, default: 0 },
   unlockRequirements: {
@@ -48,6 +130,19 @@ const stageSchema = new Schema({
     quizPassed: { type: Boolean, default: false }
   },
   status: { type: String, enum: ['draft', 'active', 'locked', 'completed'], default: 'locked' }
+}, { timestamps: true });
+
+const stageTemplateSchema = new Schema({
+  owner: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  type: { type: String, enum: ['story', 'quiz', 'memory', 'mixed'], required: true },
+  experience: stageExperienceSchema,
+  letter: letterSchema,
+  quiz: quizSchema,
+  memory: stageMemorySchema,
+  completionRules: completionRulesSchema,
+  archived: { type: Boolean, default: false },
+  archivedAt: Date
 }, { timestamps: true });
 
 const journeySchema = new Schema({
@@ -83,6 +178,12 @@ const submissionSchema = new Schema({
   recipient: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   status: { type: String, enum: ['draft', 'submitted', 'pending_review', 'approved', 'rejected', 'resubmission_required'], default: 'draft' },
   media: [{ type: String }],
+  mediaMetadata: [{
+    _id: false,
+    mediaId: { type: String, required: true },
+    caption: { type: String, trim: true, maxlength: 1000 },
+    description: { type: String, trim: true, maxlength: 2000 }
+  }],
   history: [{ status: String, reason: String, reviewer: Schema.Types.ObjectId, at: { type: Date, default: Date.now } }]
 }, { timestamps: true });
 
@@ -280,6 +381,7 @@ module.exports = {
   User: mongoose.models.User || mongoose.model('User', userSchema),
   Journey: mongoose.models.Journey || mongoose.model('Journey', journeySchema),
   Stage: mongoose.models.Stage || mongoose.model('Stage', stageSchema),
+  StageTemplate: mongoose.models.StageTemplate || mongoose.model('StageTemplate', stageTemplateSchema),
   QRInvitation: mongoose.models.QRInvitation || mongoose.model('QRInvitation', qrSchema),
   Submission: mongoose.models.Submission || mongoose.model('Submission', submissionSchema),
   Notification: mongoose.models.Notification || mongoose.model('Notification', notificationSchema),

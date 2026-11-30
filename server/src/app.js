@@ -13,7 +13,7 @@ const { createPrivateMediaUrl, getPrivateMediaTtl, hasAssetFormat, reconfirmPriv
 const auth = require('./middleware/auth');
 const { getJwtSecret } = require('./middleware/auth');
 const { connectDatabase } = require('./config/db');
-const { User, Journey, Stage, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery } = require('./models');
+const { User, Journey, Stage, StageTemplate, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery } = require('./models');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -263,6 +263,168 @@ function getAttachmentDeliveryUrl(asset) {
 
 function validObjectId(value) {
   return typeof value === 'string' && /^[a-f\d]{24}$/i.test(value);
+}
+
+const stageConfigFields = ['experience', 'letter', 'quiz', 'memory', 'completionRules'];
+const stageTypes = ['story', 'quiz', 'memory', 'mixed'];
+const configFieldNames = {
+  experience: ['theme', 'accentColor', 'typography', 'transition', 'openingText', 'estimatedMinutes', 'blocks'],
+  blocks: ['id', 'type', 'title', 'body', 'enabled', 'optional'],
+  memory: ['recipientInstructions', 'participantInstructions', 'categories', 'minimumPhotos', 'minimumVideos', 'maximumParticipants', 'captionsRequired', 'descriptionsRequired', 'approvalRequired', 'deadline'],
+  categories: ['name', 'description'],
+  completionRules: ['requireLetterRead', 'requireQuizPassed', 'requiredUploads', 'minimumApprovedParticipants', 'requireCreatorApproval'],
+  letter: ['heading', 'paragraphs', 'image', 'imageMedia', 'greeting', 'highlights', 'quotations', 'signature', 'closing', 'handwritten', 'envelope', 'minimumReadingSeconds', 'requiredReadingSeconds'],
+  quotations: ['text', 'attribution'],
+  quiz: ['questions', 'passingMarks', 'maxAttempts', 'settings'],
+  questions: ['_id', 'prompt', 'type', 'options', 'answer', 'acceptedAnswers', 'marks', 'hint', 'title', 'description', 'explanation', 'difficulty', 'timeLimit', 'feedback', 'gradingMode', 'requiresManualReview'],
+  settings: ['enableHints', 'shuffleQuestions', 'completionMessage']
+};
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function recordHasOnlyFields(value, allowedFields) {
+  return !isRecord(value) || Object.keys(value).every(key => allowedFields.includes(key));
+}
+
+function configHasOnlyAllowedFields(config) {
+  if (!recordHasOnlyFields(config, stageConfigFields)) return false;
+  for (const field of stageConfigFields) {
+    const value = config[field];
+    if (value == null || !isRecord(value)) continue;
+    if (!recordHasOnlyFields(value, configFieldNames[field])) return false;
+    if (field === 'experience' && Array.isArray(value.blocks)
+      && value.blocks.some(block => !recordHasOnlyFields(block, configFieldNames.blocks))) return false;
+    if (field === 'memory' && Array.isArray(value.categories)
+      && value.categories.some(category => !recordHasOnlyFields(category, configFieldNames.categories))) return false;
+    if (field === 'letter' && Array.isArray(value.quotations)
+      && value.quotations.some(quotation => !recordHasOnlyFields(quotation, configFieldNames.quotations))) return false;
+    if (field === 'quiz') {
+      if (Array.isArray(value.questions)
+        && value.questions.some(question => !recordHasOnlyFields(question, configFieldNames.questions))) return false;
+      if (!recordHasOnlyFields(value.settings, configFieldNames.settings)) return false;
+    }
+  }
+  return true;
+}
+
+async function validateStageConfig(config) {
+  if (!isRecord(config)) return 'Configuration must be an object';
+  if (!configHasOnlyAllowedFields(config)) return 'Configuration contains unsupported fields';
+  const stage = new Stage({
+    journey: new mongoose.Types.ObjectId(),
+    number: 1,
+    title: 'Configuration validation',
+    ...config
+  });
+  try {
+    await stage.validate();
+    return null;
+  } catch {
+    return 'Stage configuration is invalid';
+  }
+}
+
+function templateConfigFromInput(config) {
+  if (!isRecord(config)) return null;
+  const copied = {};
+  for (const key of stageConfigFields) {
+    if (config[key] !== undefined) copied[key] = config[key];
+  }
+  if (copied.letter && isRecord(copied.letter)) {
+    copied.letter = { ...copied.letter };
+    delete copied.letter.imageMedia;
+  }
+  if (copied.quiz) copied.quiz = quizWithGradingModes(copied.quiz);
+  return copied;
+}
+
+function quizWithGradingModes(quiz) {
+  if (!isRecord(quiz) || !Array.isArray(quiz.questions)) return quiz;
+  return {
+    ...quiz,
+    questions: quiz.questions.map(question => {
+      if (!isRecord(question)) return question;
+      const autoGraded = ['multiple_choice', 'true_false'].includes(question.type);
+      const manual = question.gradingMode === 'manual' || !autoGraded;
+      return { ...question, gradingMode: manual ? 'manual' : 'automatic', requiresManualReview: manual };
+    })
+  };
+}
+
+function configForStage(config) {
+  const copied = { ...config };
+  if (copied.quiz !== undefined) copied.quiz = quizWithGradingModes(copied.quiz);
+  return copied;
+}
+
+function stageTemplateForResponse(template) {
+  const result = template.toObject();
+  const config = {};
+  for (const field of stageConfigFields) {
+    if (result[field] !== undefined) {
+      config[field] = result[field];
+      delete result[field];
+    }
+  }
+  result.config = config;
+  return result;
+}
+
+function removeQuizAnswers(value) {
+  if (Array.isArray(value)) return value.map(removeQuizAnswers);
+  if (!isRecord(value)) return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  const result = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (/^(answer|acceptedAnswers|correctAnswer|correctAnswers)$/i.test(key)) continue;
+    result[key] = removeQuizAnswers(nested);
+  }
+  return result;
+}
+
+async function approveSubmissionAndUnlock(submission, reviewerId, reason) {
+  submission.status = 'approved';
+  submission.history.push({
+    status: 'approved',
+    reason: reason || (reviewerId ? undefined : 'Automatically approved by stage completion rules.'),
+    reviewer: reviewerId,
+    at: new Date()
+  });
+  await MediaAsset.updateMany(
+    { _id: { $in: submission.media }, stage: submission.stage },
+    { $set: { approvalStatus: 'approved' } }
+  );
+  const stage = await Stage.findById(submission.stage);
+  let canUnlockNext = false;
+  if (stage) {
+    const approvedParticipants = await FamilyParticipant.countDocuments({
+      journey: submission.journey, stage: stage._id, status: 'approved'
+    });
+    const requiredParticipants = Math.max(
+      Number(stage.participantRequirement || 0),
+      Number(stage.completionRules?.minimumApprovedParticipants || 0)
+    );
+    canUnlockNext = approvedParticipants >= requiredParticipants;
+    if (canUnlockNext) await Stage.updateOne({ _id: stage._id }, { $set: { status: 'completed' } });
+  }
+  await submission.save();
+  if (canUnlockNext && stage) {
+    const unlockedStage = await Stage.findOneAndUpdate(
+      { journey: submission.journey, number: stage.number + 1, status: 'locked' },
+      { $set: { status: 'active' } },
+      { returnDocument: 'after' }
+    );
+    if (unlockedStage) await Notification.create({
+      user: submission.recipient,
+      title: 'A new chapter is unlocked',
+      message: `${unlockedStage.title} is ready for you.`,
+      stage: unlockedStage._id,
+      link: '/recipient'
+    });
+  }
 }
 
 function defaultGiftItems() {
@@ -548,9 +710,14 @@ function getDeviceCategory(userAgent = '') {
 
 function stageForResponse(stage, hideAnswers = false, includeMediaIds = false) {
   const result = stage.toObject();
-  if (hideAnswers && result.quiz?.questions) {
-    result.quiz.questions = result.quiz.questions.map(({ answer, ...question }) => question);
+  if (hideAnswers) {
+    if (result.quiz) result.quiz = quizWithGradingModes(result.quiz);
+    return stripStageMedia(removeQuizAnswers(result), includeMediaIds);
   }
+  return stripStageMedia(result, includeMediaIds);
+}
+
+function stripStageMedia(result, includeMediaIds) {
   if (result.instructionMedia) {
     result.instructionVideoUrl = getDeliveryUrl(result.instructionMedia);
     if (includeMediaIds) result.instructionMediaId = result.instructionMedia._id;
@@ -1326,6 +1493,120 @@ app.post('/api/recipient/gift-hunt/:giftId/confirm', auth('recipient'), giftDisc
   res.status(201).json({ discovery: { _id: discovery._id, status: discovery.status, confirmedAt: discovery.confirmedAt } });
 });
 
+app.get('/api/admin/stage-templates', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Stage templates require MongoDB' });
+  const filter = { owner: req.user.id };
+  if (req.query.includeArchived !== 'true') filter.archived = false;
+  const templates = await StageTemplate.find(filter).sort({ updatedAt: -1 });
+  res.json({ templates: templates.map(stageTemplateForResponse) });
+});
+
+app.post('/api/admin/stage-templates', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Stage templates require MongoDB' });
+  const { name, type, config = {} } = req.body || {};
+  if (typeof name !== 'string' || !name.trim() || name.trim().length > 120) {
+    return res.status(400).json({ message: 'Template name is required and must be 120 characters or fewer' });
+  }
+  if (!stageTypes.includes(type)) return res.status(400).json({ message: 'Stage type must be story, quiz, memory, or mixed' });
+  if (!isRecord(config) || Object.keys(config).some(key => !stageConfigFields.includes(key))) {
+    return res.status(400).json({ message: 'Template config must contain only supported stage configuration fields' });
+  }
+  const cleanConfig = templateConfigFromInput(config);
+  if (await validateStageConfig(configForStage(cleanConfig))) return res.status(400).json({ message: 'Stage configuration is invalid' });
+  const template = await StageTemplate.create({
+    owner: req.user.id, name: name.trim(), type, ...cleanConfig
+  });
+  res.status(201).json({ template: stageTemplateForResponse(template) });
+});
+
+app.patch('/api/admin/stage-templates/:templateId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Stage templates require MongoDB' });
+  if (!validObjectId(req.params.templateId)) return res.status(400).json({ message: 'Template ID is invalid' });
+  const template = await StageTemplate.findOne({ _id: req.params.templateId, owner: req.user.id });
+  if (!template) return res.status(404).json({ message: 'Stage template not found' });
+  const { name, type, config, archived } = req.body || {};
+  if (name !== undefined) {
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 120) return res.status(400).json({ message: 'Template name is required and must be 120 characters or fewer' });
+    template.name = name.trim();
+  }
+  if (type !== undefined) {
+    if (!stageTypes.includes(type)) return res.status(400).json({ message: 'Stage type must be story, quiz, memory, or mixed' });
+    template.type = type;
+  }
+  if (config !== undefined) {
+    if (!isRecord(config) || Object.keys(config).some(key => !stageConfigFields.includes(key))) {
+      return res.status(400).json({ message: 'Template config must contain only supported stage configuration fields' });
+    }
+    const cleanConfig = templateConfigFromInput(config);
+    if (await validateStageConfig(configForStage(cleanConfig))) return res.status(400).json({ message: 'Stage configuration is invalid' });
+    for (const field of stageConfigFields) {
+      if (Object.prototype.hasOwnProperty.call(cleanConfig, field)) template[field] = cleanConfig[field];
+    }
+  }
+  if (archived !== undefined) {
+    if (typeof archived !== 'boolean') return res.status(400).json({ message: 'Archived must be a boolean' });
+    template.archived = archived;
+    template.archivedAt = archived ? template.archivedAt || new Date() : undefined;
+  }
+  await template.save();
+  res.json({ template: stageTemplateForResponse(template) });
+});
+
+app.delete('/api/admin/stage-templates/:templateId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Stage templates require MongoDB' });
+  if (!validObjectId(req.params.templateId)) return res.status(400).json({ message: 'Template ID is invalid' });
+  const template = await StageTemplate.findOne({ _id: req.params.templateId, owner: req.user.id });
+  if (!template) return res.status(404).json({ message: 'Stage template not found' });
+  template.archived = true;
+  template.archivedAt = template.archivedAt || new Date();
+  await template.save();
+  res.json({ template: stageTemplateForResponse(template) });
+});
+
+app.post('/api/admin/stage-templates/:templateId/duplicate', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Stage templates require MongoDB' });
+  if (!validObjectId(req.params.templateId)) return res.status(400).json({ message: 'Template ID is invalid' });
+  const source = await StageTemplate.findOne({ _id: req.params.templateId, owner: req.user.id });
+  if (!source) return res.status(404).json({ message: 'Stage template not found' });
+  const data = source.toObject();
+  delete data._id;
+  delete data.__v;
+  delete data.createdAt;
+  delete data.updatedAt;
+  const template = await StageTemplate.create({
+    ...data, name: `${source.name} (copy)`, archived: false, archivedAt: undefined
+  });
+  res.status(201).json({ template: stageTemplateForResponse(template) });
+});
+
+app.post('/api/admin/stage-templates/:templateId/apply', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Stage templates require MongoDB' });
+  if (!validObjectId(req.params.templateId) || !validObjectId(req.body?.stageId)) {
+    return res.status(400).json({ message: 'A valid template ID and stage ID are required' });
+  }
+  const template = await StageTemplate.findOne({ _id: req.params.templateId, owner: req.user.id });
+  if (!template) return res.status(404).json({ message: 'Stage template not found' });
+  if (template.archived) return res.status(409).json({ message: 'Archived templates cannot be applied' });
+  const stage = await Stage.findById(req.body.stageId);
+  if (!stage) return res.status(404).json({ message: 'Stage not found' });
+  const journey = await Journey.findOne({ _id: stage.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to edit this stage' });
+  stage.type = template.type;
+  for (const field of ['experience', 'memory', 'completionRules', 'quiz']) {
+    if (template[field] !== undefined) stage[field] = template[field];
+  }
+  if (template.letter !== undefined) {
+    const existingLetter = stage.letter?.toObject?.() || {};
+    const templateLetter = template.letter.toObject?.() || template.letter;
+    delete templateLetter.imageMedia;
+    stage.letter = { ...existingLetter, ...templateLetter };
+  }
+  const config = Object.fromEntries(stageConfigFields.map(field => [field, stage[field]?.toObject?.() || stage[field]]));
+  if (await validateStageConfig(configForStage(config))) return res.status(400).json({ message: 'Stage configuration is invalid' });
+  await stage.save();
+  res.json({ stage: stage.toObject() });
+});
+
 app.get('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
   const stage = await Stage.findById(req.params.stageId)
     .populate('instructionMedia')
@@ -1377,7 +1658,7 @@ app.patch('/api/admin/journey/:journeyId', auth('admin'), async (req, res) => {
 
 app.post('/api/admin/stages', auth('admin'), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Configure MONGODB_URI before creating stages' });
-  const { journeyId, title, type, subtitle, description, instructions, completionMessage, participantRequirement, requiredUploads, status, letter, quiz } = req.body || {};
+  const { journeyId, title, type, subtitle, description, instructions, completionMessage, participantRequirement, requiredUploads, status } = req.body || {};
   if (!validObjectId(journeyId)) return res.status(400).json({ message: 'A valid journey ID is required to create a stage' });
   if (typeof title !== 'string' || !title.trim()) return res.status(400).json({ message: 'Stage title is required' });
   if (type !== undefined && !['story', 'quiz', 'memory', 'mixed'].includes(type)) return res.status(400).json({ message: 'Stage type must be story, quiz, memory, or mixed' });
@@ -1386,7 +1667,13 @@ app.post('/api/admin/stages', auth('admin'), async (req, res) => {
   if (status !== undefined && !['draft', 'active', 'locked'].includes(status)) return res.status(400).json({ message: 'Stage status is invalid' });
   if (requiredUploads !== undefined && (!Number.isInteger(Number(requiredUploads)) || Number(requiredUploads) < 0 || Number(requiredUploads) > 20)) return res.status(400).json({ message: 'Required uploads must be a whole number between 0 and 20' });
   if (participantRequirement !== undefined && (!Number.isInteger(Number(participantRequirement)) || Number(participantRequirement) < 0 || Number(participantRequirement) > 20)) return res.status(400).json({ message: 'Required participants must be a whole number between 0 and 20' });
-  if (quiz !== undefined && (!quiz || !Array.isArray(quiz.questions))) return res.status(400).json({ message: 'Quiz configuration must include a questions list' });
+  const stageConfig = {};
+  for (const field of stageConfigFields) if (req.body?.[field] !== undefined) stageConfig[field] = req.body[field];
+  if (stageConfig.quiz !== undefined && (!isRecord(stageConfig.quiz) || !Array.isArray(stageConfig.quiz.questions))) {
+    return res.status(400).json({ message: 'Quiz configuration must include a questions list' });
+  }
+  const cleanStageConfig = configForStage(stageConfig);
+  if (await validateStageConfig(cleanStageConfig)) return res.status(400).json({ message: 'Stage configuration is invalid' });
   const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
   if (!journey) return res.status(404).json({ message: 'Journey not found' });
   if (status === 'active' && await Stage.exists({ journey: journey._id, status: 'active' })) {
@@ -1399,7 +1686,7 @@ app.post('/api/admin/stages', auth('admin'), async (req, res) => {
     instructions, completionMessage,
     participantRequirement: Number(participantRequirement) || 0,
     requiredUploads: Number(requiredUploads) || 0,
-    letter, quiz,
+    ...cleanStageConfig,
     status: status || (number === 1 ? 'active' : 'locked')
   });
   res.status(201).json(stage);
@@ -1478,7 +1765,16 @@ app.patch('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
     stage.requiredUploads = Number(requiredUploads);
   }
   if (unlockRequirements !== undefined) stage.unlockRequirements = unlockRequirements;
+  const stageConfig = {};
+  for (const field of ['experience', 'memory', 'completionRules']) {
+    if (req.body?.[field] !== undefined) stageConfig[field] = req.body[field];
+  }
+  if (quiz !== undefined) {
+    if (!isRecord(quiz) || !Array.isArray(quiz.questions)) return res.status(400).json({ message: 'Quiz configuration must include a questions list' });
+    stageConfig.quiz = quiz;
+  }
   if (letter !== undefined) {
+    if (!isRecord(letter)) return res.status(400).json({ message: 'Letter configuration must be an object' });
     const nextLetter = { ...(stage.letter?.toObject?.() || {}), ...letter };
     if (letter.imageMedia !== undefined) {
       const imageMedia = await MediaAsset.findOne({ _id: letter.imageMedia, journey: journey._id, stage: stage._id, owner: req.user.id, purpose: 'letter' });
@@ -1486,6 +1782,12 @@ app.patch('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
       nextLetter.imageMedia = imageMedia._id;
     }
     stage.letter = nextLetter;
+    stageConfig.letter = nextLetter;
+  }
+  const cleanStageConfig = configForStage(stageConfig);
+  if (await validateStageConfig(cleanStageConfig)) return res.status(400).json({ message: 'Stage configuration is invalid' });
+  for (const field of ['experience', 'memory', 'completionRules', 'quiz']) {
+    if (cleanStageConfig[field] !== undefined) stage[field] = cleanStageConfig[field];
   }
   if (req.body.coverMedia !== undefined) {
     const coverMedia = await MediaAsset.findOne({ _id: req.body.coverMedia, journey: journey._id, stage: stage._id, owner: req.user.id, purpose: 'cover' });
@@ -1497,7 +1799,6 @@ app.patch('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
     if (!instructionMedia) return res.status(400).json({ message: 'Instruction video must be uploaded to this chapter by this admin' });
     stage.instructionMedia = instructionMedia._id;
   }
-  if (quiz !== undefined) stage.quiz = quiz;
   await stage.save();
   const safeStage = stage.toObject();
   if (safeStage.quiz?.questions) safeStage.quiz.questions = safeStage.quiz.questions.map(({ answer, ...question }) => question);
@@ -1861,8 +2162,16 @@ app.get('/api/recipient/quizzes/:stageId', auth('recipient'), async (req, res) =
   const progress = await LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id });
   if (stage.letter?.paragraphs?.length && !progress?.markedRead) return res.status(403).json({ message: 'Read the letter before starting its quiz' });
   const attempts = await QuizAttempt.countDocuments({ journey: session.journey, stage: stage._id, recipient: req.user.id });
-  const questions = stage.quiz.questions.map(({ _id, prompt, type, options, marks, hint }) => ({ id: _id, prompt, type, options, marks, hint }));
-  res.json({ questions, attemptsUsed: attempts, attemptsRemaining: Math.max(0, Number(stage.quiz.maxAttempts || 3) - attempts), passingMarks: stage.quiz.passingMarks });
+  const questions = stage.quiz.questions.map(({ _id, prompt, type, options, marks, hint, title, description, explanation, difficulty, timeLimit, feedback, gradingMode, requiresManualReview }) => ({
+    id: _id, prompt, type, options, marks, hint, title, description, explanation, difficulty, timeLimit, feedback, gradingMode, requiresManualReview
+  }));
+  res.json({
+    questions,
+    settings: stage.quiz.settings,
+    attemptsUsed: attempts,
+    attemptsRemaining: Math.max(0, Number(stage.quiz.maxAttempts || 3) - attempts),
+    passingMarks: stage.quiz.passingMarks
+  });
 });
 
 app.post('/api/recipient/stages/:stageId/submit', auth('recipient'), async (req, res) => {
@@ -1871,11 +2180,14 @@ app.post('/api/recipient/stages/:stageId/submit', auth('recipient'), async (req,
   if (!session) return res.status(403).json({ message: 'Verified journey access is required' });
   const stage = await Stage.findOne({ _id: req.params.stageId, journey: session.journey, status: 'active' });
   if (!stage) return res.status(403).json({ message: 'This stage is not currently available' });
-  if (stage.letter?.paragraphs?.length) {
+  const stageRules = stage.completionRules || {};
+  const requireLetterRead = stageRules.requireLetterRead ?? Boolean(stage.letter?.paragraphs?.length);
+  if (requireLetterRead) {
     const progress = await LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id });
     if (!progress?.markedRead) return res.status(400).json({ message: 'Mark the stage letter as read before submitting' });
   }
-  if (stage.quiz?.questions?.length) {
+  const requireQuizPassed = stageRules.requireQuizPassed ?? Boolean(stage.quiz?.questions?.length);
+  if (requireQuizPassed) {
     const passedAttempt = await QuizAttempt.exists({ journey: session.journey, stage: stage._id, recipient: req.user.id, passed: true });
     if (!passedAttempt) return res.status(400).json({ message: 'Pass the chapter quiz before submitting' });
   }
@@ -1885,13 +2197,72 @@ app.post('/api/recipient/stages/:stageId/submit', auth('recipient'), async (req,
   });
   if (activeSubmission) return res.status(409).json({ message: 'This chapter is already waiting for review' });
   const approvedParticipants = await FamilyParticipant.countDocuments({ journey: session.journey, stage: stage._id, status: 'approved' });
-  if (approvedParticipants < Number(stage.participantRequirement || 0)) return res.status(400).json({ message: `${approvedParticipants}/${stage.participantRequirement} approved participants collected` });
-  const mediaIds = Array.isArray(req.body.media) ? req.body.media : [];
-  if (new Set(mediaIds.map(String)).size !== mediaIds.length) return res.status(400).json({ message: 'A memory can only be included once in a submission' });
-  const ownedMedia = await MediaAsset.find({ _id: { $in: mediaIds }, owner: req.user.id, journey: session.journey, stage: stage._id }).select('_id');
+  const requiredParticipants = Math.max(
+    Number(stage.participantRequirement || 0),
+    Number(stageRules.minimumApprovedParticipants || 0)
+  );
+  if (approvedParticipants < requiredParticipants) return res.status(400).json({ message: `${approvedParticipants}/${requiredParticipants} approved participants collected` });
+  if (req.body.media !== undefined && !Array.isArray(req.body.media)) {
+    return res.status(400).json({ message: 'Submission media must be a list' });
+  }
+  const uploads = (req.body.media || []).map(item => {
+    if (typeof item === 'string') return { mediaId: item };
+    if (!isRecord(item) || Object.keys(item).some(key => !['mediaId', 'caption', 'description'].includes(key))) return null;
+    return item;
+  });
+  if (uploads.some(upload => !upload || !validObjectId(upload.mediaId))) {
+    return res.status(400).json({ message: 'Each memory must include a valid mediaId' });
+  }
+  for (const upload of uploads) {
+    if ((upload.caption !== undefined && (typeof upload.caption !== 'string' || upload.caption.length > 1000))
+      || (upload.description !== undefined && (typeof upload.description !== 'string' || upload.description.length > 2000))) {
+      return res.status(400).json({ message: 'Memory captions must be 1,000 characters and descriptions 2,000 characters or fewer' });
+    }
+    if (typeof upload.caption === 'string') upload.caption = upload.caption.trim();
+    if (typeof upload.description === 'string') upload.description = upload.description.trim();
+  }
+  const mediaIds = uploads.map(upload => upload.mediaId);
+  if (new Set(mediaIds).size !== mediaIds.length) return res.status(400).json({ message: 'A memory can only be included once in a submission' });
+  const ownedMedia = await MediaAsset.find({
+    _id: { $in: mediaIds }, owner: req.user.id, journey: session.journey, stage: stage._id
+  }).select('_id resourceType');
   if (ownedMedia.length !== mediaIds.length) return res.status(400).json({ message: 'Submission contains media not uploaded to this stage' });
-  if (ownedMedia.length < Number(stage.requiredUploads || 0)) return res.status(400).json({ message: `${ownedMedia.length}/${stage.requiredUploads} required memories uploaded` });
-  const submission = await Submission.create({ journey: session.journey, stage: stage._id, recipient: req.user.id, status: 'submitted', media: mediaIds, history: [{ status: 'submitted' }] });
+  const memoryRules = stage.memory || {};
+  const photoCount = ownedMedia.filter(asset => asset.resourceType === 'image').length;
+  const videoCount = ownedMedia.filter(asset => asset.resourceType === 'video').length;
+  if (photoCount < Number(memoryRules.minimumPhotos || 0)) {
+    return res.status(400).json({ message: `${photoCount}/${memoryRules.minimumPhotos} required photos uploaded` });
+  }
+  if (videoCount < Number(memoryRules.minimumVideos || 0)) {
+    return res.status(400).json({ message: `${videoCount}/${memoryRules.minimumVideos} required videos uploaded` });
+  }
+  if (memoryRules.captionsRequired && uploads.some(upload => !upload.caption)) {
+    return res.status(400).json({ message: 'A caption is required for every submitted memory' });
+  }
+  if (memoryRules.descriptionsRequired && uploads.some(upload => !upload.description)) {
+    return res.status(400).json({ message: 'A description is required for every submitted memory' });
+  }
+  const requiredUploads = Math.max(Number(stage.requiredUploads || 0), Number(stageRules.requiredUploads || 0));
+  if (ownedMedia.length < requiredUploads) return res.status(400).json({ message: `${ownedMedia.length}/${requiredUploads} required memories uploaded` });
+  const requireCreatorApproval = stageRules.requireCreatorApproval !== false;
+  const submission = await Submission.create({
+    journey: session.journey, stage: stage._id, recipient: req.user.id,
+    status: 'submitted',
+    media: mediaIds,
+    mediaMetadata: uploads.filter(upload => upload.caption !== undefined || upload.description !== undefined),
+    history: [{ status: 'submitted' }]
+  });
+  if (!requireCreatorApproval) {
+    await approveSubmissionAndUnlock(submission);
+    await Notification.create({
+      user: req.user.id,
+      title: 'Your moment was approved',
+      message: 'Your completed chapter is now part of the private gallery.',
+      stage: stage._id,
+      link: '/recipient'
+    });
+    return res.status(201).json(submission);
+  }
   const journey = await Journey.findById(session.journey).select('admin');
   if (journey) await Notification.create({ user: journey.admin, title: 'A chapter was submitted', message: `Stage ${stage.number}: ${stage.title} is ready for review.`, stage: stage._id, link: '/admin' });
   res.status(201).json(submission);
@@ -1981,7 +2352,7 @@ app.post('/api/recipient/quizzes/:stageId/attempt', auth('recipient'), async (re
     for (const question of stage.quiz.questions) {
       totalMarks += Number(question.marks || 1);
       const submitted = answerMap.get(String(question._id));
-      if (question.type === 'short_answer') {
+      if (question.gradingMode === 'manual' || question.requiresManualReview || !['multiple_choice', 'true_false'].includes(question.type)) {
         needsReview = true;
       } else {
         const correct = String(submitted ?? '').trim().toLowerCase() === String(question.answer).trim().toLowerCase();
@@ -2015,6 +2386,24 @@ app.post('/api/recipient/participants', auth('recipient'), async (req, res) => {
   }
   const access = await getRecipientStage(req.user.id, stageId, true);
   if (access.error || String(access.session.journey) !== String(journeyId)) return res.status(403).json({ message: access.error || 'Journey does not match the recipient invitation' });
+  const stage = access.stage;
+  const memoryRules = stage.memory || {};
+  if (memoryRules.deadline && new Date(memoryRules.deadline).getTime() <= Date.now()) {
+    return res.status(400).json({ message: 'The memory submission deadline for this stage has passed' });
+  }
+  const maximumParticipants = Number(memoryRules.maximumParticipants || 0);
+  if (maximumParticipants > 0) {
+    const registeredParticipants = await FamilyParticipant.countDocuments({
+      journey: journeyId,
+      stage: stageId,
+      status: { $in: ['pending', 'approved'] }
+    });
+    const normalizedName = name.trim().replace(/\s+/g, ' ').toLowerCase();
+    const existing = await FamilyParticipant.findOne({ journey: journeyId, stage: stageId, normalizedName });
+    if (!existing && registeredParticipants >= maximumParticipants) {
+      return res.status(409).json({ message: `This stage accepts at most ${maximumParticipants} participants` });
+    }
+  }
   if (mediaAssets.length) {
     const assets = await MediaAsset.find({ _id: { $in: mediaAssets }, journey: journeyId, stage: stageId, owner: req.user.id }).select('_id');
     if (assets.length !== mediaAssets.length) return res.status(400).json({ message: 'Participant media must be uploaded to this stage by this recipient' });
@@ -2579,33 +2968,13 @@ app.post('/api/admin/submissions/:id/review', auth('admin'), async (req, res) =>
   if (!['submitted', 'pending_review'].includes(submission.status)) return res.status(409).json({ message: 'Only a submission awaiting review can be reviewed' });
   const journey = await Journey.findOne({ _id: submission.journey, admin: req.user.id });
   if (!journey) return res.status(403).json({ message: 'Not authorized to review this submission' });
-  submission.status = status;
-  submission.history.push({ status, reason, reviewer: req.user.id, at: new Date() });
-  let canUnlockNext = false;
   if (status === 'approved') {
-    await MediaAsset.updateMany({ _id: { $in: submission.media }, stage: submission.stage }, { $set: { approvalStatus: 'approved' } });
-    const stage = await Stage.findById(submission.stage);
-    if (stage) {
-      const approvedParticipants = await FamilyParticipant.countDocuments({ journey: submission.journey, stage: stage._id, status: 'approved' });
-      canUnlockNext = approvedParticipants >= Number(stage.participantRequirement || 0);
-      if (canUnlockNext) await Stage.updateOne({ _id: stage._id }, { $set: { status: 'completed' } });
-    }
+    await approveSubmissionAndUnlock(submission, req.user.id, reason);
   } else {
+    submission.status = 'rejected';
+    submission.history.push({ status, reason, reviewer: req.user.id, at: new Date() });
     await MediaAsset.updateMany({ _id: { $in: submission.media }, stage: submission.stage }, { $set: { approvalStatus: 'rejected' } });
-  }
-  await submission.save();
-  if (status === 'approved' && canUnlockNext) {
-    const stage = await Stage.findById(submission.stage);
-    if (stage) {
-      const unlockedStage = await Stage.findOneAndUpdate({ journey: submission.journey, number: stage.number + 1, status: 'locked' }, { $set: { status: 'active' } }, { returnDocument: 'after' });
-      if (unlockedStage) await Notification.create({
-        user: submission.recipient,
-        title: 'A new chapter is unlocked',
-        message: `${unlockedStage.title} is ready for you.`,
-        stage: unlockedStage._id,
-        link: '/recipient'
-      });
-    }
+    await submission.save();
   }
   await Notification.create({
     user: submission.recipient,
@@ -2704,4 +3073,5 @@ app.use((err, req, res, next) => {
   return res.status(status).json({ message: status >= 500 ? 'Unexpected server error' : err.message || 'Request failed' });
 });
 
+app.locals.stageForResponse = stageForResponse;
 module.exports = app;

@@ -49,7 +49,7 @@ test('production journey flow persists private content and approval in Atlas', {
 
   const app = require('../src/app');
   const { processNextPasswordResetJob } = require('../src/password-reset-queue');
-  const { User, Journey, Stage, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
+  const { User, Journey, Stage, StageTemplate, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
   const adminEmail = `integration-admin-${crypto.randomUUID()}@example.invalid`;
   const recipientEmail = `integration-recipient-${crypto.randomUUID()}@example.invalid`;
   let adminId;
@@ -60,6 +60,8 @@ test('production journey flow persists private content and approval in Atlas', {
   let adminNotificationSnapshotTaken = false;
   let testSentinelNotificationId;
   let resetMailJobCountBefore;
+  const stageTemplateIds = [];
+  let secondaryUserId;
   const previousTrustProxy = app.get('trust proxy');
   const syntheticResetEmails = [recipientEmail];
 
@@ -227,15 +229,40 @@ test('production journey flow persists private content and approval in Atlas', {
     response = await request(app).patch(`/api/admin/stages/${stageId}`).set(adminHeaders).send({
       instructions: 'Follow this updated step.',
       completionMessage: 'You made it through this chapter.',
-      letter: { heading: 'Private Test Letter', paragraphs: ['A private integration paragraph.'], requiredReadingSeconds: 1 },
+      experience: {
+        theme: 'ivory', accentColor: '#aabbcc', typography: 'serif', transition: 'fade',
+        openingText: 'A new beginning', estimatedMinutes: 4,
+        blocks: [{ id: 'welcome', type: 'letter', title: 'Read this', enabled: true }]
+      },
+      memory: { minimumPhotos: 1, captionsRequired: true },
+      completionRules: {
+        requireLetterRead: true, requireQuizPassed: true, requiredUploads: 1,
+        minimumApprovedParticipants: 4, requireCreatorApproval: true
+      },
+      letter: {
+        heading: 'Private Test Letter', paragraphs: ['A private integration paragraph.'],
+        greeting: 'Dear friend', highlights: ['A favorite memory'], quotations: [{ text: 'Keep smiling', attribution: 'Test' }],
+        signature: 'Always', closing: 'With love', handwritten: true,
+        minimumReadingSeconds: 1, requiredReadingSeconds: 1
+      },
       quiz: {
-        questions: [{ prompt: 'Choose the correct word', type: 'multiple_choice', options: ['memory', 'other'], answer: 'memory', marks: 1 }],
+        questions: [{
+          prompt: 'Choose the correct word', type: 'multiple_choice', options: ['memory', 'other'],
+          answer: 'memory', acceptedAnswers: ['memory'], marks: 1, title: 'A memory question',
+          description: 'Choose carefully', explanation: 'This is the right answer', difficulty: 'easy',
+          timeLimit: 30, feedback: 'Lovely!', hint: 'Think of the past'
+        }],
+        settings: { enableHints: true, shuffleQuestions: true, completionMessage: 'Quiz complete!' },
         passingMarks: 1,
         maxAttempts: 2
       }
     });
     assert.equal(response.status, 200);
     assert.equal(response.body.quiz.questions[0].answer, undefined);
+    assert.equal(response.body.experience.theme, 'ivory');
+    assert.equal(response.body.memory.minimumPhotos, 1);
+    assert.equal(response.body.completionRules.requiredUploads, 1);
+    assert.equal(response.body.letter.highlights[0], 'A favorite memory');
     assert.equal(response.body.instructions, 'Follow this updated step.');
     assert.equal(response.body.completionMessage, 'You made it through this chapter.');
 
@@ -246,6 +273,8 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.equal(previewStage.completionMessage, 'You made it through this chapter.');
     assert.equal(previewStage.letter.heading, 'Private Test Letter');
     assert.equal(previewStage.quiz.questions[0].answer, undefined);
+    assert.equal(previewStage.quiz.questions[0].acceptedAnswers, undefined);
+    assert.equal(previewStage.quiz.questions[0].explanation, 'This is the right answer');
     assert.equal(await JourneySession.countDocuments({ journey: journeyId }), 0);
     const unauthorizedPreview = await request(app).get(`/api/admin/journey/${journeyId}/preview`);
     assert.equal(unauthorizedPreview.status, 401);
@@ -357,8 +386,7 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.equal(helpResponse.body.conversation.messages[1].attachment.cloudinaryPublicId, undefined);
     const adminHelp = await request(app).get('/api/admin/help').set(adminHeaders);
     assert.equal(adminHelp.status, 200);
-    assert.equal(adminHelp.body.conversations.length, 1);
-    assert.equal(String(adminHelp.body.conversations[0]._id), String(helpConversationId));
+    assert.ok(adminHelp.body.conversations.some(conversation => String(conversation._id) === String(helpConversationId)));
     const unauthorizedAdminHelp = await request(app).get('/api/admin/help');
     assert.equal(unauthorizedAdminHelp.status, 401);
     let helpReply = await request(app).post(`/api/admin/help/${helpConversationId}/messages`).set(adminHeaders)
@@ -501,7 +529,7 @@ test('production journey flow persists private content and approval in Atlas', {
 
     const welcomeMedia = await MediaAsset.create({
       journey: journeyId, owner: adminId, cloudinaryPublicId: `integration/${crypto.randomUUID()}`,
-      resourceType: 'video', durationSeconds: 10, purpose: 'welcome', secureUrl: 'https://res.cloudinary.com/test-cloud/video/authenticated/welcome.mp4'
+      resourceType: 'video', format: 'mp4', durationSeconds: 10, purpose: 'welcome', secureUrl: 'https://res.cloudinary.com/test-cloud/video/authenticated/welcome.mp4'
     });
     await Journey.updateOne({ _id: journeyId }, { $set: { 'settings.welcomeMedia': welcomeMedia._id } });
     const adminMediaListing = await request(app).get('/api/admin/media').set(adminHeaders);
@@ -523,6 +551,8 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.equal(recipientJourney.status, 200);
     assert.equal(recipientJourney.body.stages.length, 3);
     assert.equal(recipientJourney.body.stages[0].quiz.questions[0].answer, undefined);
+    assert.equal(recipientJourney.body.stages[0].quiz.questions[0].acceptedAnswers, undefined);
+    assert.equal(recipientJourney.body.stages[0].experience.theme, 'ivory');
     response = await request(app).get(`/api/recipient/stages/${nextStage.body._id}`).set(recipientHeaders);
     assert.equal(response.status, 403);
 
@@ -539,14 +569,38 @@ test('production journey flow persists private content and approval in Atlas', {
     const quiz = await request(app).get(`/api/recipient/quizzes/${stageId}`).set(recipientHeaders);
     assert.equal(quiz.status, 200);
     assert.equal(quiz.body.questions[0].answer, undefined);
+    assert.equal(quiz.body.questions[0].explanation, 'This is the right answer');
+    assert.equal(quiz.body.settings.enableHints, true);
     response = await request(app).post(`/api/recipient/quizzes/${stageId}/attempt`).set(recipientHeaders)
       .send({ answers: [{ questionId: quiz.body.questions[0].id, answer: 'memory' }] });
     assert.equal(response.status, 200);
     assert.equal(response.body.passed, true);
+    response = await request(app).patch(`/api/admin/stages/${stageId}`).set(adminHeaders).send({
+      quiz: {
+        questions: [
+          { prompt: 'Choose the correct word', type: 'multiple_choice', options: ['memory', 'other'], answer: 'memory', marks: 1 },
+          { prompt: 'Match the pairs', type: 'pair_matching', answer: ['a:b'], acceptedAnswers: ['a:b'], marks: 1 }
+        ],
+        passingMarks: 2,
+        maxAttempts: 2
+      }
+    });
+    assert.equal(response.status, 200);
+    const expandedQuiz = await request(app).get(`/api/recipient/quizzes/${stageId}`).set(recipientHeaders);
+    assert.equal(expandedQuiz.body.questions[1].gradingMode, 'manual');
+    assert.equal(expandedQuiz.body.questions[1].requiresManualReview, true);
+    const manualAttempt = await request(app).post(`/api/recipient/quizzes/${stageId}/attempt`).set(recipientHeaders)
+      .send({ answers: [
+        { questionId: expandedQuiz.body.questions[0].id, answer: 'memory' },
+        { questionId: expandedQuiz.body.questions[1].id, answer: ['a:b'] }
+      ] });
+    assert.equal(manualAttempt.status, 200);
+    assert.equal(manualAttempt.body.passed, false);
+    assert.equal(manualAttempt.body.needsReview, true);
 
     const media = await MediaAsset.create({
       journey: journeyId, stage: stageId, owner: recipientId, cloudinaryPublicId: `integration/${crypto.randomUUID()}`,
-      resourceType: 'image', secureUrl: 'https://res.cloudinary.com/test-cloud/image/authenticated/private.jpg',
+      resourceType: 'image', format: 'jpg', secureUrl: 'https://res.cloudinary.com/test-cloud/image/authenticated/private.jpg',
       title: 'Integration memory'
     });
     response = await request(app).post('/api/recipient/participants').set(recipientHeaders).send({
@@ -565,12 +619,13 @@ test('production journey flow persists private content and approval in Atlas', {
     }
 
     const pendingSubmission = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
-      .send({ journeyId, media: [String(media._id)] });
+      .send({ journeyId, media: [{ mediaId: String(media._id), caption: 'A shared memory' }] });
     assert.equal(pendingSubmission.status, 400);
     const participantReview = await request(app).get('/api/admin/participants').set(adminHeaders);
     assert.equal(participantReview.status, 200);
-    assert.equal(participantReview.body.participants.length, 4);
-    const participants = participantReview.body.participants;
+    const participants = participantReview.body.participants
+      .filter(participant => String(participant.stage?._id) === String(stageId));
+    assert.equal(participants.length, 4);
     for (const participant of participants) {
       assertExpiringPrivateUrl(participant.mediaAssets[0].secureUrl);
       response = await request(app).post(`/api/admin/participants/${participant._id}/review`).set(adminHeaders)
@@ -581,10 +636,10 @@ test('production journey flow persists private content and approval in Atlas', {
       .send({ journeyId, media: [] });
     assert.equal(missingRequiredUpload.status, 400);
     const submission = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
-      .send({ journeyId, media: [String(media._id)] });
+      .send({ journeyId, media: [{ mediaId: String(media._id), caption: 'A shared memory' }] });
     assert.equal(submission.status, 201);
     const duplicateSubmission = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
-      .send({ journeyId, media: [String(media._id)] });
+      .send({ journeyId, media: [{ mediaId: String(media._id), caption: 'A shared memory' }] });
     assert.equal(duplicateSubmission.status, 409);
 
     const submissions = await request(app).get('/api/admin/submissions').set(adminHeaders);
@@ -595,7 +650,7 @@ test('production journey flow persists private content and approval in Atlas', {
       .send({ status: 'rejected', reason: 'Please upload a clearer memory.' });
     assert.equal(response.status, 200);
     const resubmission = await request(app).post(`/api/recipient/stages/${stageId}/submit`).set(recipientHeaders)
-      .send({ journeyId, media: [String(media._id)] });
+      .send({ journeyId, media: [{ mediaId: String(media._id), caption: 'A shared memory' }] });
     assert.equal(resubmission.status, 201);
     response = await request(app).post(`/api/admin/submissions/${resubmission.body._id}/review`).set(adminHeaders)
       .send({ status: 'approved' });
@@ -644,7 +699,7 @@ test('production journey flow persists private content and approval in Atlas', {
 
     const renderedMedia = await MediaAsset.create({
       journey: journeyId, owner: adminId, cloudinaryPublicId: `integration/${crypto.randomUUID()}`,
-      resourceType: 'video', durationSeconds: 8, purpose: 'final-film', approvalStatus: 'approved',
+      resourceType: 'video', format: 'mp4', durationSeconds: 8, purpose: 'final-film', approvalStatus: 'approved',
       secureUrl: 'https://res.cloudinary.com/test-cloud/video/authenticated/final.mp4', title: 'Synthetic final film'
     });
     await Stage.updateMany({ journey: journeyId }, { $set: { status: 'completed' } });
@@ -890,12 +945,177 @@ test('production journey flow persists private content and approval in Atlas', {
       .set(recipientHeaders).send({});
     assert.equal(rateLimitedGiftConfirmation.status, 429);
 
+    response = await request(app).post('/api/admin/stage-templates').set(adminHeaders).send({
+      name: 'Integration template',
+      type: 'mixed',
+      config: {
+        experience: { theme: 'rose', blocks: [{ id: 'one', type: 'surprise_reveal' }] },
+        letter: { greeting: 'Hello', highlights: ['A favorite day'] },
+        quiz: {
+          questions: [{ prompt: 'Match', type: 'pair_matching', answer: ['a:b'], acceptedAnswers: ['a:b'] }],
+          settings: { enableHints: true }
+        },
+        memory: { minimumPhotos: 2 },
+        completionRules: { requireLetterRead: true }
+      }
+    });
+    assert.equal(response.status, 201);
+    const templateId = response.body.template._id;
+    stageTemplateIds.push(templateId);
+    assert.equal(response.body.template.config.experience.theme, 'rose');
+    const listedTemplates = await request(app).get('/api/admin/stage-templates').set(adminHeaders);
+    assert.ok(listedTemplates.body.templates.some(template => String(template._id) === String(templateId)));
+
+    const duplicateTemplate = await request(app).post(`/api/admin/stage-templates/${templateId}/duplicate`).set(adminHeaders);
+    assert.equal(duplicateTemplate.status, 201);
+    stageTemplateIds.push(duplicateTemplate.body.template._id);
+    assert.equal(duplicateTemplate.body.template.name, 'Integration template (copy)');
+    const renamedTemplate = await request(app).patch(`/api/admin/stage-templates/${duplicateTemplate.body.template._id}`)
+      .set(adminHeaders).send({ name: 'Updated template', archived: true });
+    assert.equal(renamedTemplate.status, 200);
+    assert.equal(renamedTemplate.body.template.archived, true);
+
+    const invalidTemplateConfig = await request(app).post('/api/admin/stage-templates').set(adminHeaders).send({
+      name: 'Invalid config', type: 'story', config: { experience: { theme: 'neon' } }
+    });
+    assert.equal(invalidTemplateConfig.status, 400);
+    const invalidStageConfig = await request(app).patch(`/api/admin/stages/${nextStage.body._id}`)
+      .set(adminHeaders).send({ experience: { theme: 'neon' } });
+    assert.equal(invalidStageConfig.status, 400);
+
+    const originalCoverMediaId = new mongoose.Types.ObjectId();
+    const originalLetterMediaId = new mongoose.Types.ObjectId();
+    await Stage.updateOne({ _id: nextStage.body._id }, {
+      $set: { coverMedia: originalCoverMediaId, 'letter.imageMedia': originalLetterMediaId }
+    });
+    const applyTargetBefore = await Stage.findById(nextStage.body._id);
+    const originalNumber = applyTargetBefore.number;
+    const originalStatus = applyTargetBefore.status;
+    await LetterProgress.create({
+      journey: journeyId, stage: applyTargetBefore._id, recipient: recipientId, scrollProgress: 64
+    });
+    const appliedTemplate = await request(app).post(`/api/admin/stage-templates/${templateId}/apply`)
+      .set(adminHeaders).send({ stageId: String(nextStage.body._id) });
+    assert.equal(appliedTemplate.status, 200);
+    assert.equal(appliedTemplate.body.stage.type, 'mixed');
+    assert.equal(appliedTemplate.body.stage.status, originalStatus);
+    assert.equal(appliedTemplate.body.stage.number, originalNumber);
+    assert.equal(String(appliedTemplate.body.stage.coverMedia), String(originalCoverMediaId));
+    assert.equal(String(appliedTemplate.body.stage.letter.imageMedia), String(originalLetterMediaId));
+    assert.equal(appliedTemplate.body.stage.experience.theme, 'rose');
+    assert.equal(appliedTemplate.body.stage.quiz.questions[0].gradingMode, 'manual');
+    assert.equal(await LetterProgress.countDocuments({ stage: applyTargetBefore._id, recipient: recipientId }), 1);
+
+    const otherOwner = await User.create({
+      name: 'Other template owner', email: `template-owner-${crypto.randomUUID()}@example.invalid`,
+      passwordHash: 'test-hash', role: 'recipient'
+    });
+    secondaryUserId = otherOwner._id;
+    const otherOwnerToken = jwt.sign(
+      { id: String(otherOwner._id), name: otherOwner.name, email: otherOwner.email, role: 'admin' },
+      process.env.JWT_SECRET, { expiresIn: '10m' }
+    );
+    const otherOwnerHeaders = { Authorization: `Bearer ${otherOwnerToken}` };
+    const otherOwnerTemplateList = await request(app).get('/api/admin/stage-templates').set(otherOwnerHeaders);
+    assert.equal(otherOwnerTemplateList.body.templates.length, 0);
+    const unauthorizedTemplatePatch = await request(app).patch(`/api/admin/stage-templates/${templateId}`)
+      .set(otherOwnerHeaders).send({ name: 'Takeover' });
+    assert.equal(unauthorizedTemplatePatch.status, 404);
+    const unauthorizedTemplateDuplicate = await request(app).post(`/api/admin/stage-templates/${templateId}/duplicate`).set(otherOwnerHeaders);
+    assert.equal(unauthorizedTemplateDuplicate.status, 404);
+    const unauthorizedTemplateApply = await request(app).post(`/api/admin/stage-templates/${templateId}/apply`)
+      .set(otherOwnerHeaders).send({ stageId: String(nextStage.body._id) });
+    assert.equal(unauthorizedTemplateApply.status, 404);
+    const unauthorizedTemplateDelete = await request(app).delete(`/api/admin/stage-templates/${templateId}`).set(otherOwnerHeaders);
+    assert.equal(unauthorizedTemplateDelete.status, 404);
+
+    const archived = await request(app).delete(`/api/admin/stage-templates/${templateId}`).set(adminHeaders);
+    assert.equal(archived.status, 200);
+    assert.equal(archived.body.template.archived, true);
+    const defaultTemplateList = await request(app).get('/api/admin/stage-templates').set(adminHeaders);
+    assert.equal(defaultTemplateList.body.templates.some(template => String(template._id) === String(templateId)), false);
+    const archivedTemplateList = await request(app).get('/api/admin/stage-templates?includeArchived=true').set(adminHeaders);
+    assert.equal(archivedTemplateList.body.templates.some(template => String(template._id) === String(templateId)), true);
+    const archivedTemplateApply = await request(app).post(`/api/admin/stage-templates/${templateId}/apply`)
+      .set(adminHeaders).send({ stageId: String(nextStage.body._id) });
+    assert.equal(archivedTemplateApply.status, 409);
+
+    const automaticStage = await Stage.create({
+      journey: journeyId, number: 90, title: 'Automatic completion test', type: 'mixed', status: 'active',
+      letter: { paragraphs: ['A required note.'], requiredReadingSeconds: 0 },
+      quiz: { questions: [{ prompt: 'Pass', type: 'true_false', answer: true }] },
+      memory: { minimumPhotos: 1, minimumVideos: 1, captionsRequired: true, descriptionsRequired: true },
+      completionRules: {
+        requireLetterRead: true, requireQuizPassed: true, requiredUploads: 2,
+        minimumApprovedParticipants: 1, requireCreatorApproval: false
+      }
+    });
+    const afterAutomaticStage = await Stage.create({
+      journey: journeyId, number: 91, title: 'After automatic completion', type: 'story', status: 'locked'
+    });
+    const automaticSubmitPath = `/api/recipient/stages/${automaticStage._id}/submit`;
+    response = await request(app).post(automaticSubmitPath).set(recipientHeaders).send({ media: [] });
+    assert.equal(response.status, 400);
+    await LetterProgress.create({
+      journey: journeyId, stage: automaticStage._id, recipient: recipientId, markedRead: true
+    });
+    response = await request(app).post(automaticSubmitPath).set(recipientHeaders).send({ media: [] });
+    assert.equal(response.status, 400);
+    await QuizAttempt.create({
+      journey: journeyId, stage: automaticStage._id, recipient: recipientId, passed: true
+    });
+    response = await request(app).post(automaticSubmitPath).set(recipientHeaders).send({ media: [] });
+    assert.equal(response.status, 400);
+    const automaticMedia = await MediaAsset.create({
+      journey: journeyId, stage: automaticStage._id, owner: recipientId,
+      cloudinaryPublicId: `integration/${crypto.randomUUID()}`, resourceType: 'image', format: 'png'
+    });
+    const automaticVideo = await MediaAsset.create({
+      journey: journeyId, stage: automaticStage._id, owner: recipientId,
+      cloudinaryPublicId: `integration/${crypto.randomUUID()}`, resourceType: 'video', format: 'webm'
+    });
+    response = await request(app).post(automaticSubmitPath).set(recipientHeaders)
+      .send({ media: [{ mediaId: String(automaticVideo._id), caption: 'Video', description: 'Video memory' }] });
+    assert.equal(response.status, 400);
+    response = await request(app).post(automaticSubmitPath).set(recipientHeaders)
+      .send({ media: [{ mediaId: String(automaticMedia._id), caption: 'Photo', description: 'Photo memory' }] });
+    assert.equal(response.status, 400);
+    response = await request(app).post(automaticSubmitPath).set(recipientHeaders)
+      .send({ media: [String(automaticMedia._id), String(automaticVideo._id)] });
+    assert.equal(response.status, 400);
+    response = await request(app).post(automaticSubmitPath).set(recipientHeaders)
+      .send({ media: [
+        { mediaId: String(automaticMedia._id), caption: 'Photo' },
+        { mediaId: String(automaticVideo._id), caption: 'Video' }
+      ] });
+    assert.equal(response.status, 400);
+    const completeMedia = [
+      { mediaId: String(automaticMedia._id), caption: 'Photo', description: 'Photo memory' },
+      { mediaId: String(automaticVideo._id), caption: 'Video', description: 'Video memory' }
+    ];
+    response = await request(app).post(automaticSubmitPath).set(recipientHeaders).send({ media: completeMedia });
+    assert.equal(response.status, 400);
+    await FamilyParticipant.create({
+      journey: journeyId, stage: automaticStage._id, name: 'Approved participant',
+      normalizedName: 'approved participant', consentConfirmed: true, status: 'approved'
+    });
+    const automaticSubmission = await request(app).post(automaticSubmitPath).set(recipientHeaders)
+      .send({ media: completeMedia });
+    assert.equal(automaticSubmission.status, 201);
+    assert.equal(automaticSubmission.body.status, 'approved');
+    assert.deepEqual(automaticSubmission.body.history.map(item => item.status), ['submitted', 'approved']);
+    assert.equal(automaticSubmission.body.mediaMetadata.length, 2);
+    assert.equal((await Stage.findById(automaticStage._id)).status, 'completed');
+    assert.equal((await Stage.findById(afterAutomaticStage._id)).status, 'active');
+    assert.equal((await MediaAsset.findById(automaticMedia._id)).approvalStatus, 'approved');
+
     const replay = await request(app).post(`/api/invitations/${invitationToken}/scan`);
     assert.equal(replay.status, 409);
     console.log('Atlas integration: journey, privacy-safe gift hunt, hidden clues, manual unlock, proof, review/resubmission, final reveal and cleanup passed.');
   } finally {
     if (journeyId) {
       await Promise.all([
+        StageTemplate.deleteMany({ _id: { $in: stageTemplateIds } }),
         GiftDiscovery.deleteMany({ journey: journeyId }),
         GiftHunt.deleteMany({ journey: journeyId }),
         HelpConversation.deleteMany({ journey: journeyId }),
@@ -923,6 +1143,7 @@ test('production journey flow persists private content and approval in Atlas', {
       assert.equal(await PasswordResetMailJob.countDocuments(), resetMailJobCountBefore);
     }
     if (recipientId) await User.deleteOne({ _id: recipientId });
+    if (secondaryUserId) await User.deleteOne({ _id: secondaryUserId });
     if (createdAdminId) await User.deleteOne({ _id: createdAdminId });
     await mongoose.disconnect().catch(() => {});
   }

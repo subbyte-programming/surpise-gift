@@ -1,16 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion'
-import { ArrowRight, Bell, ChevronDown, Eye, EyeOff, FileUp, Film, Heart, Image, LockKeyhole, Menu, Play, Search, Sparkles, Sun, Upload, X } from 'lucide-react'
+import { ArrowRight, Bell, Check, ChevronDown, Eye, EyeOff, FileUp, Film, Heart, Image, LockKeyhole, Menu, Play, Search, Sparkles, Sun, Upload, X } from 'lucide-react'
 import './App.css'
 import { AdminGiftHunt, RecipientGiftHunt } from './GiftHunt'
 import { api, apiBaseUrl } from './api'
 import './cinematic-theme.css'
 import Elias from './components/ui/elias-author-hero'
 import type { EliasBook, EliasLetter } from './components/ui/elias-author-hero'
+import StageStudio from './StageStudio'
+import type { StageDraft, StageStudioStage } from './StageStudio'
 
 type User = { id: string; name: string; email: string; role: 'admin' | 'recipient' }
-type Stage = { _id: string; number: number; title: string; type?: 'story' | 'quiz' | 'memory' | 'mixed'; subtitle?: string; description?: string; instructions?: string; completionMessage?: string; status: string; participantRequirement?: number; requiredUploads?: number; letter?: { heading?: string; paragraphs?: string[]; requiredReadingSeconds?: number; imageUrl?: string; imageMediaId?: string }; quiz?: { questions?: any[]; passingMarks?: number; maxAttempts?: number }; instructionVideo?: string; instructionVideoUrl?: string; instructionMediaId?: string; coverMediaId?: string; coverImageUrl?: string; flyerMediaId?: string; flyerUrl?: string; letterProgress?: { markedRead?: boolean }; approvedParticipants?: number; latestAttempt?: { passed?: boolean; earnedMarks?: number; totalMarks?: number; reviewStatus?: string }; latestSubmission?: { status?: string } }
+type Stage = StageStudioStage & { _id: string; number: number; title: string; status: string; letterProgress?: { markedRead?: boolean }; approvedParticipants?: number; latestAttempt?: { passed?: boolean; earnedMarks?: number; totalMarks?: number; reviewStatus?: string }; latestSubmission?: { status?: string } }
 type MediaAsset = { _id: string; title?: string; description?: string; tags?: string[]; secureUrl: string; resourceType: 'image' | 'video'; approvalStatus?: string; purpose?: string; durationSeconds?: number; createdAt?: string; downloadAllowed?: boolean; stage?: { _id?: string; number?: number; title?: string } }
 type UploadPurpose = 'memory' | 'instruction' | 'letter' | 'cover' | 'flyer' | 'welcome' | 'final-film' | 'help-attachment'
 
@@ -505,8 +507,10 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
   const [consent, setConsent] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<number | null>(null)
   const [quiz, setQuiz] = useState<any>(null)
-  const [answers, setAnswers] = useState<Record<string, string>>({})
+  const [answers, setAnswers] = useState<Record<string, string | string[]>>({})
   const [quizResult, setQuizResult] = useState<any>(null)
+  const [quizIndex, setQuizIndex] = useState(0)
+  const [revealedBlocks, setRevealedBlocks] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const xhrRef = useRef<XMLHttpRequest | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -579,6 +583,16 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
   }
   async function addParticipant(event: React.FormEvent) {
     event.preventDefault()
+    const memoryDeadline = initialStage.memory?.deadline
+    if (memoryDeadline && new Date(memoryDeadline).getTime() <= Date.now()) {
+      setError('The memory submission deadline for this stage has passed.')
+      return
+    }
+    const maximumParticipants = Number(initialStage.memory?.maximumParticipants || 0)
+    if (maximumParticipants > 0 && Number(detail?.participantCount || 0) >= maximumParticipants) {
+      setError(`This stage accepts at most ${maximumParticipants} participants.`)
+      return
+    }
     if (!consent || !participantMedia.length) { setError('Participant consent and at least one uploaded photo/video are required.'); return }
     setBusy(true)
     try {
@@ -604,6 +618,8 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
       const { data } = await api.get(`/recipient/quizzes/${initialStage._id}`)
       setQuiz(data)
       setQuizResult(null)
+      setQuizIndex(0)
+      setAnswers({})
     } catch (err: any) { setError(err.response?.data?.message || 'Could not load quiz') }
   }
   async function submitQuiz(event: React.FormEvent) {
@@ -631,49 +647,169 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
   const stage = detail?.stage || initialStage
   const letter = stage.letter
   const hasLetter = Boolean(letter?.heading || letter?.paragraphs?.length)
-  const requiredSeconds = letter?.requiredReadingSeconds || 20
+  const hasQuiz = Boolean(stage.quiz?.questions?.length)
+  const experienceBlocks = (stage.experience?.blocks || []).filter((block: any) => block.enabled !== false)
+  const hasBlockLayout = Boolean(stage.experience?.blocks?.length)
+  const hasBlock = (type: string) => experienceBlocks.some((block: any) => block.type === type)
+  const stageType = stage.type || 'mixed'
+  const requireLetterRead = Boolean(stage.completionRules?.requireLetterRead ?? hasLetter)
+  const requireQuizPassed = Boolean(stage.completionRules?.requireQuizPassed ?? hasQuiz)
+  const showLetter = hasLetter && (
+    stageType === 'story'
+    || stageType === 'mixed' && (!hasBlockLayout || hasBlock('letter'))
+    || requireLetterRead
+  )
+  const showQuiz = hasQuiz && (
+    stageType === 'quiz'
+    || stageType === 'mixed' && (!hasBlockLayout || hasBlock('quiz'))
+    || !hasBlockLayout && stageType === 'story'
+    || requireQuizPassed
+  )
+  const showMemory = stageType === 'memory'
+    || stageType === 'mixed' && (!hasBlockLayout || hasBlock('memory'))
+    || Boolean(stage.requiredUploads || stage.participantRequirement || stage.completionRules?.requiredUploads || stage.completionRules?.minimumApprovedParticipants)
+  const requiredSeconds = letter?.requiredReadingSeconds ?? 20
+  const readingPercent = requiredSeconds <= 0 ? 100 : Math.min(100, Math.round(readSeconds / requiredSeconds * 100))
   const letterRead = Boolean(detail?.letterProgress?.markedRead)
-  const participantsNeeded = Number(stage.participantRequirement || 0)
+  const participantsNeeded = Math.max(Number(stage.participantRequirement || 0), Number(stage.completionRules?.minimumApprovedParticipants || 0))
   const participantsReady = Number(detail?.participantCount || 0) >= participantsNeeded
   const quizPassed = Boolean(detail?.latestAttempt?.passed)
   const completed = stage.status === 'completed'
-  const canSubmit = stage.status === 'active' && participantsReady && (!hasLetter || letterRead) && (!stage.quiz?.questions?.length || quizPassed) && detail?.latestSubmission?.status !== 'submitted' && detail?.latestSubmission?.status !== 'pending_review'
+  const requiredUploads = Math.max(Number(stage.requiredUploads || 0), Number(stage.completionRules?.requiredUploads || 0))
+  const photoCount = uploads.filter(asset => asset.resourceType === 'image').length
+  const videoCount = uploads.filter(asset => asset.resourceType === 'video').length
+  const memoryUploadsReady = uploads.length >= requiredUploads
+    && photoCount >= Number(stage.memory?.minimumPhotos || 0)
+    && videoCount >= Number(stage.memory?.minimumVideos || 0)
+  const creatorApprovalRequired = stage.completionRules?.requireCreatorApproval !== false
+  const canSubmit = stage.status === 'active' && participantsReady && (!requireLetterRead || letterRead) && (!requireQuizPassed || quizPassed) && memoryUploadsReady && detail?.latestSubmission?.status !== 'submitted' && detail?.latestSubmission?.status !== 'pending_review'
   const rejectionReason = detail?.latestSubmission?.status === 'rejected' ? detail.latestSubmission.history?.at(-1)?.reason : ''
+  const accentStyle = { '--stage-accent': stage.experience?.accentColor || '#d5a74e' } as CSSProperties
+  const interactiveBlocks = experienceBlocks.filter((block: any) => !['letter', 'quiz', 'memory'].includes(block.type))
+  const activeQuestion = quiz?.questions?.[quizIndex]
+  const multiSelectQuestion = ['multiple_correct', 'multiple_select'].includes(activeQuestion?.type)
+  const textAnswerQuestion = ['short_answer', 'fill_blank', 'riddle', 'secret_code', 'emoji_guess', 'personality'].includes(activeQuestion?.type)
+  const activeAnswer = answers[activeQuestion?.id]
+  const hasActiveAnswer = Array.isArray(activeAnswer) ? activeAnswer.length > 0 : Boolean(activeAnswer?.trim())
+  const mixedLayout = stageType === 'mixed' && hasBlockLayout
+  function toggleExperienceBlock(id: string) {
+    setRevealedBlocks(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
+  }
+  function renderLetter(block?: any) {
+    const body = block?.body ? [block.body] : letter?.paragraphs || []
+    return <section className="letter-card" id={block ? undefined : 'letters'} key={block?.id || 'letter'}>
+      <button className="letter-toggle" onClick={() => setLetterOpen(!letterOpen)}><span><span className="wax-small">✦</span><b>{block?.title || letter?.heading || 'A letter for you'}</b><small>{letterRead ? 'Marked as read' : 'A private note from the creator'}</small></span><ChevronDown className={letterOpen ? 'rotated' : ''} /></button>
+      {letterOpen && <>{letter?.imageUrl && <img className="letter-illustration" src={letter.imageUrl} alt="Letter illustration" />}<div className="letter-scroll" ref={scrollRef} onScroll={recordScroll}><div className="letter-paper">{letter?.greeting && <p className="letter-greeting">{letter.greeting}</p>}{body.map((paragraph: string, index: number) => <p key={index}>{paragraph}</p>)}{letter?.highlights?.map((highlight: string, index: number) => <p className="letter-highlight" key={`highlight-${index}`}>{highlight}</p>)}{letter?.closing && <p>{letter.closing}</p>}{letter?.signature && <p className="letter-signature">{letter.signature}</p>}</div></div><div className="reading-footer"><span>{readingPercent}% reading time · {scrollProgress}% scroll</span><button className="small-button" disabled={letterRead || readSeconds < requiredSeconds || scrollProgress < 90} onClick={markLetterRead}>{letterRead ? 'Letter read ✓' : 'I have read this letter'}</button></div></>}
+    </section>
+  }
+  function renderQuiz() {
+    return <section className="quiz-area" key="quiz">
+      <div className="panel-heading"><div><span>REFLECTION</span><h2>{stageType === 'quiz' ? 'Your chapter challenge' : 'Chapter quiz'}</h2></div><button className="small-button" disabled={completed || (requireLetterRead && !letterRead) || detail?.latestAttempt?.passed} onClick={openQuiz}>{detail?.latestAttempt?.passed ? 'Passed ✓' : 'Begin quiz'}</button></div>
+      {quiz && !quizResult && activeQuestion && <form onSubmit={submitQuiz}>
+        <div className="quiz-progress"><span>QUESTION {quizIndex + 1} OF {quiz.questions.length}</span><div><i style={{ width: `${((quizIndex + 1) / quiz.questions.length) * 100}%` }} /></div></div>
+        <fieldset className="quiz-question" key={activeQuestion.id}>
+          <legend>{activeQuestion.prompt} <small>({activeQuestion.marks} mark{activeQuestion.marks === 1 ? '' : 's'})</small></legend>
+          {textAnswerQuestion
+            ? <textarea value={typeof activeAnswer === 'string' ? activeAnswer : ''} onChange={event => setAnswers(current => ({ ...current, [activeQuestion.id]: event.target.value }))} required />
+            : (activeQuestion.options || []).map((option: string) => <label className="quiz-option" key={option}><input
+              type={multiSelectQuestion ? 'checkbox' : 'radio'}
+              name={activeQuestion.id}
+              value={option}
+              checked={multiSelectQuestion ? Array.isArray(activeAnswer) && activeAnswer.includes(option) : activeAnswer === option}
+              onChange={event => setAnswers(current => {
+                if (!multiSelectQuestion) return { ...current, [activeQuestion.id]: option }
+                const selected = Array.isArray(current[activeQuestion.id]) ? current[activeQuestion.id] as string[] : []
+                return { ...current, [activeQuestion.id]: event.target.checked ? [...selected, option] : selected.filter(item => item !== option) }
+              })}
+              required={!multiSelectQuestion}
+            />{option}</label>)}
+        </fieldset>
+        {stage.quiz?.enableHints && activeQuestion.hint && <details className="quiz-hint"><summary>Need a small hint?</summary><p>{activeQuestion.hint}</p></details>}
+        <p className="quiz-attempts">{quiz.attemptsRemaining} attempt(s) remaining.{textAnswerQuestion ? ' This answer may be reviewed by the creator.' : ''}</p>
+        <div className="quiz-navigation"><button className="small-button" type="button" disabled={quizIndex === 0} onClick={() => setQuizIndex(index => Math.max(0, index - 1))}>Previous</button>{quizIndex < quiz.questions.length - 1 ? <button className="gold-button" type="button" disabled={!hasActiveAnswer} onClick={() => setQuizIndex(index => Math.min(quiz.questions.length - 1, index + 1))}>Next question <ArrowRight size={16} /></button> : <button className="gold-button" type="submit" disabled={busy || !hasActiveAnswer}>{busy ? 'Checking…' : 'Submit answers'}</button>}</div>
+      </form>}
+      {quizResult && <div className="quiz-result"><b>{quizResult.needsReview ? 'Your written answer is with the creator for review.' : `${quizResult.earnedMarks}/${quizResult.totalMarks} marks — ${quizResult.passed ? 'You passed!' : 'You can try again.'}`}</b></div>}
+    </section>
+  }
+  function renderMemory() {
+    return <>
+      {stage.memory?.recipientInstructions && <section className="memory-instructions"><span>MEMORY COLLECTION</span><p>{stage.memory.recipientInstructions}</p></section>}
+      {participantsNeeded > 0 && <section className="participants-area">
+        <div className="panel-heading"><div><span>FAMILY MEMORIES</span><h2>{detail?.participantCount || 0}/{participantsNeeded} approved</h2></div></div>
+        <p>Each person should confirm they agree to share their memory. Ask before adding any photo or video.</p>
+        {stage.memory?.participantInstructions && <p className="memory-participant-instructions">{stage.memory.participantInstructions}</p>}
+        {stage.memory?.deadline && <p className="memory-deadline">Submission deadline: {new Date(stage.memory.deadline).toLocaleString()}</p>}
+        {detail?.participants?.map((participant: any) => <div className="participant-line" key={participant._id}><span>{participant.nickname || participant.name}</span><small>{participant.status}</small></div>)}
+        {completed ? <p className="completed-note">This chapter is complete. Its memories are now part of your journey.</p> : <form className="participant-form" onSubmit={addParticipant}><input value={participantName} onChange={event => setParticipantName(event.target.value)} placeholder="Participant name" required /><input value={participantNickname} onChange={event => setParticipantNickname(event.target.value)} placeholder="Nickname (optional)" /><textarea value={participantMessage} onChange={event => setParticipantMessage(event.target.value)} placeholder="A short message (optional)" /><label className="consent-check"><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} />I confirm this participant has consented to share these memories.</label><UploadPicker onChange={selectFiles} busy={busy} progress={uploadProgress} label="Add participant photo or video" /><button className="small-button" disabled={busy || !consent || !participantMedia.length}>Register participant</button></form>}
+      </section>}
+      {participantsNeeded === 0 && !completed && <section className="upload-area"><div><FileUp /><span><b>Share a memory for this chapter</b><small>Images and videos up to 100 MB are sent directly to private cloud storage.</small></span></div>{stage.memory?.categories?.length > 0 && <div className="memory-categories">{stage.memory.categories.map((category: any) => <span key={category.name} title={category.description}>{category.name}</span>)}</div>}{(requiredUploads > 0 || stage.memory?.minimumPhotos > 0 || stage.memory?.minimumVideos > 0) && <p className="memory-upload-requirements">Ready: {uploads.length}/{requiredUploads} uploads · {photoCount}/{Number(stage.memory?.minimumPhotos || 0)} photos · {videoCount}/{Number(stage.memory?.minimumVideos || 0)} videos</p>}<UploadPicker onChange={selectFiles} busy={busy} progress={uploadProgress} label="Choose photo or video" /></section>}
+    </>
+  }
+  function renderMoment(block: any) {
+    const revealed = revealedBlocks.includes(block.id)
+    const requiresReveal = ['secret_message', 'hidden_envelope', 'surprise_reveal', 'video_reveal', 'audio_message'].includes(block.type)
+    return <article className={`experience-moment moment-${block.type}`} key={block.id}>
+      <span>{block.type.replace(/_/g, ' ')}</span><h3>{block.title || 'A little surprise'}</h3>
+      {requiresReveal && !revealed
+        ? <button className="small-button" type="button" onClick={() => toggleExperienceBlock(block.id)}>{block.type === 'hidden_envelope' ? 'Open the envelope' : 'Reveal this moment'}</button>
+        : <motion.p initial={{ opacity: 0, y: 7 }} animate={{ opacity: 1, y: 0 }}>{block.body}</motion.p>}
+      {revealed && requiresReveal && <button className="text-button" type="button" onClick={() => toggleExperienceBlock(block.id)}>Hide for now</button>}
+    </article>
+  }
+  function renderMixedLayout() {
+    const renderedModules = new Set<string>()
+    return <div className="experience-sequence">
+      {experienceBlocks.map((block: any) => {
+        if (block.type === 'letter') {
+          if (renderedModules.has('letter')) return null
+          renderedModules.add('letter')
+          return <div className="experience-sequence-item" key={block.id}>{showLetter || block.body || block.title ? renderLetter(block) : null}</div>
+        }
+        if (block.type === 'quiz') {
+          if (renderedModules.has('quiz')) return null
+          renderedModules.add('quiz')
+          return <div className="experience-sequence-item" key={block.id}>{showQuiz && renderQuiz()}</div>
+        }
+        if (block.type === 'memory') {
+          if (renderedModules.has('memory')) return null
+          renderedModules.add('memory')
+          return <div className="experience-sequence-item" key={block.id}>{showMemory && renderMemory()}</div>
+        }
+        return <div className="experience-sequence-item" key={block.id}>{renderMoment(block)}</div>
+      })}
+      {showLetter && !hasBlock('letter') && <div className="experience-sequence-item">{renderLetter()}</div>}
+      {showQuiz && !hasBlock('quiz') && <div className="experience-sequence-item">{renderQuiz()}</div>}
+      {showMemory && !hasBlock('memory') && <div className="experience-sequence-item">{renderMemory()}</div>}
+      {showLetter && hasLetter && <Link className="small-button letter-reader-link" to={`/recipient/letter/${initialStage._id}`}>Read Your Secret Letter</Link>}
+    </div>
+  }
 
   return <div className="dialog-backdrop stage-backdrop" role="dialog" aria-modal="true" aria-label={stage.title}>
-    <section className="stage-dialog">
+    <section className={`stage-dialog experience-stage experience-${stageType} theme-${stage.experience?.theme || 'midnight'}`} style={accentStyle}>
       <button className="dialog-close" onClick={onClose} aria-label="Close">×</button>
       <span className="eyebrow">CHAPTER {String(stage.number).padStart(2, '0')}</span>
       <h2>{stage.title}</h2>
+      <span className="experience-type-label">{stageType === 'story' ? 'A STORY TO OPEN' : stageType === 'quiz' ? 'A CHALLENGE TO SOLVE' : stageType === 'memory' ? 'A MEMORY TO GATHER' : 'A CHAPTER OF SURPRISES'}</span>
       {stage.subtitle && <p className="stage-subtitle">{stage.subtitle}</p>}
       {stage.description && <p className="stage-intro">{stage.description}</p>}
+      {stage.experience?.openingText && <p className="experience-opening">{stage.experience.openingText}</p>}
       {stage.instructions && <section className="stage-instructions"><b>Your next little step</b><p>{stage.instructions}</p></section>}
       {error && <p className="error stage-error" role="alert">{error}</p>}
       {stage.instructionVideoUrl && <div className="instruction-video"><video src={stage.instructionVideoUrl} controls playsInline controlsList="nodownload" /><span><Play size={14} /> Chapter instructions</span></div>}
       {stage.flyerUrl && <img className="chapter-flyer" src={stage.flyerUrl} alt={`${stage.title} flyer`} />}
-      {hasLetter && <section className="letter-card" id="letters">
-        <button className="letter-toggle" onClick={() => setLetterOpen(!letterOpen)}><span><span className="wax-small">✦</span><b>{letter.heading || 'A letter for you'}</b><small>{letterRead ? 'Marked as read' : 'A private note from the creator'}</small></span><ChevronDown className={letterOpen ? 'rotated' : ''} /></button>
-        {letterOpen && <>{letter.imageUrl && <img className="letter-illustration" src={letter.imageUrl} alt="Letter illustration" />}<div className="letter-scroll" ref={scrollRef} onScroll={recordScroll}><div className="letter-paper">{(letter.paragraphs || []).map((paragraph: string, index: number) => <p key={index}>{paragraph}</p>)}</div></div><div className="reading-footer"><span>{Math.min(100, Math.round(readSeconds / requiredSeconds * 100))}% reading time · {scrollProgress}% scroll</span><button className="small-button" disabled={letterRead || readSeconds < requiredSeconds || scrollProgress < 90} onClick={markLetterRead}>{letterRead ? 'Letter read ✓' : 'I have read this letter'}</button></div></>}
-      </section>}
-      {hasLetter && <Link className="small-button letter-reader-link" to={`/recipient/letter/${initialStage._id}`}>Read Your Secret Letter</Link>}
-      {stage.quiz?.questions?.length > 0 && <section className="quiz-area">
-        <div className="panel-heading"><div><span>REFLECTION</span><h2>Chapter quiz</h2></div><button className="small-button" disabled={completed || (!letterRead && hasLetter) || detail?.latestAttempt?.passed} onClick={openQuiz}>{detail?.latestAttempt?.passed ? 'Passed ✓' : 'Begin quiz'}</button></div>
-        {quiz && !quizResult && <form onSubmit={submitQuiz}>{quiz.questions.map((question: any, index: number) => <fieldset className="quiz-question" key={question.id}><legend>{index + 1}. {question.prompt} <small>({question.marks} mark{question.marks === 1 ? '' : 's'})</small></legend>{question.type === 'short_answer' ? <textarea value={answers[question.id] || ''} onChange={event => setAnswers(current => ({ ...current, [question.id]: event.target.value }))} required /> : (question.options || []).map((option: string) => <label className="quiz-option" key={option}><input type="radio" name={question.id} value={option} checked={answers[question.id] === option} onChange={event => setAnswers(current => ({ ...current, [question.id]: event.target.value }))} required />{option}</label>)}</fieldset>)}<p className="quiz-attempts">{quiz.attemptsRemaining} attempt(s) remaining. Short answers are reviewed by the creator.</p><button className="gold-button" type="submit" disabled={busy}>Submit answers</button></form>}
-        {quizResult && <div className="quiz-result"><b>{quizResult.needsReview ? 'Your written answer is with the creator for review.' : `${quizResult.earnedMarks}/${quizResult.totalMarks} marks — ${quizResult.passed ? 'You passed!' : 'You can try again.'}`}</b></div>}
-      </section>}
-      {participantsNeeded > 0 && <section className="participants-area">
-        <div className="panel-heading"><div><span>FAMILY MEMORIES</span><h2>{detail?.participantCount || 0}/{participantsNeeded} approved</h2></div></div>
-        <p>Each person should confirm they agree to share their memory. Ask before adding any photo or video.</p>
-        {detail?.participants?.map((participant: any) => <div className="participant-line" key={participant._id}><span>{participant.nickname || participant.name}</span><small>{participant.status}</small></div>)}
-        {completed ? <p className="completed-note">This chapter is complete. Its memories are now part of your journey.</p> : <form className="participant-form" onSubmit={addParticipant}><input value={participantName} onChange={event => setParticipantName(event.target.value)} placeholder="Participant name" required /><input value={participantNickname} onChange={event => setParticipantNickname(event.target.value)} placeholder="Nickname (optional)" /><textarea value={participantMessage} onChange={event => setParticipantMessage(event.target.value)} placeholder="A short message (optional)" /><label className="consent-check"><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} />I confirm this participant has consented to share these memories.</label><UploadPicker onChange={selectFiles} busy={busy} progress={uploadProgress} label="Add participant photo or video" /><button className="small-button" disabled={busy || !consent || !participantMedia.length}>Register participant</button></form>}
-      </section>}
-      {participantsNeeded === 0 && !completed && <section className="upload-area"><div><FileUp /><span><b>Share a memory for this chapter</b><small>Images and videos up to 100 MB are sent directly to private cloud storage.</small></span></div><UploadPicker onChange={selectFiles} busy={busy} progress={uploadProgress} label="Choose photo or video" /></section>}
+      {mixedLayout ? renderMixedLayout() : <>
+        {showLetter && renderLetter()}
+        {showLetter && <Link className="small-button letter-reader-link" to={`/recipient/letter/${initialStage._id}`}>Read Your Secret Letter</Link>}
+        {showQuiz && renderQuiz()}
+        {interactiveBlocks.length > 0 && <section className="experience-moments" aria-label="Chapter moments">{interactiveBlocks.map(renderMoment)}</section>}
+        {showMemory && renderMemory()}
+      </>}
       {participantMedia.length > 0 && participantsNeeded > 0 && <p className="upload-summary">{participantMedia.length} participant file(s) ready to register</p>}
       {uploads.length > 0 && <div className="uploaded-list">{uploads.map(asset => <span key={asset._id}>{asset.resourceType === 'video' ? <Film size={14} /> : <Image size={14} />}{asset.title || 'Memory'} <small>{asset.approvalStatus || 'pending review'}</small></span>)}</div>}
       {rejectionReason && <div className="rejection-note"><b>Your moment deserves another try.</b><p>{rejectionReason}</p></div>}
       {detail?.latestSubmission && <p className="submission-status">Latest submission: <b>{detail.latestSubmission.status}</b></p>}
       {completed && stage.completionMessage && <p className="completed-note">{stage.completionMessage}</p>}
-      <div className="stage-actions">{completed ? <><small>This chapter has been approved and completed.</small><Link className="gold-button" to="/recipient">Continue Your Journey <ArrowRight size={17} /></Link></> : canSubmit ? <button className="gold-button" disabled={busy} onClick={submitStage}>{busy ? 'Working…' : 'Submit chapter for review'} <ArrowRight size={17} /></button> : <small>{detail?.latestSubmission?.status === 'submitted' || detail?.latestSubmission?.status === 'pending_review' ? 'Your chapter is waiting for the creator’s review.' : 'Complete this chapter’s requirements to submit it.'}</small>}</div>
+      <div className="stage-actions">{completed ? <><small>This chapter has been approved and completed.</small><Link className="gold-button" to="/recipient">Continue Your Journey <ArrowRight size={17} /></Link></> : canSubmit ? <button className="gold-button" disabled={busy} onClick={submitStage}>{busy ? 'Working…' : creatorApprovalRequired ? 'Submit chapter for review' : 'Complete this chapter'} <ArrowRight size={17} /></button> : <small>{detail?.latestSubmission?.status === 'submitted' || detail?.latestSubmission?.status === 'pending_review' ? 'Your chapter is waiting for the creator’s review.' : 'Complete this chapter’s requirements to submit it.'}</small>}</div>
     </section>
   </div>
 }
@@ -869,66 +1005,44 @@ function Admin() {
       await refresh()
     } catch (error: any) { setMessage(error.response?.data?.message || 'Could not update journey settings') }
   }
-  async function createStage(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault()
-    const form = new FormData(e.currentTarget)
-    try {
-      const content = contentFromForm(form)
-      const { data: createdStage } = await api.post('/admin/stages', {
-        journeyId: data?.journey?._id, title: form.get('title'), type: form.get('type'), subtitle: form.get('subtitle'),
-        description: form.get('description'), instructions: form.get('instructions'), completionMessage: form.get('completionMessage'),
-        participantRequirement: Number(form.get('participantRequirement')) || 0,
-        requiredUploads: content.requiredUploads, letter: content.letter, quiz: content.quiz, status: form.get('status')
-      })
-      setDialog(null)
-      try {
-        await refresh()
-        setMessage(`Stage ${createdStage.number} saved as ${createdStage.status} and refreshed in the stage list.`)
-      } catch (error: any) {
-        setMessage(`Stage was saved in MongoDB, but the dashboard could not refresh. Reload before retrying to avoid creating a duplicate. ${error.response?.data?.message || ''}`.trim())
+  async function persistStage(draft: StageDraft, stageId?: string) {
+    if (!data?.journey?._id) throw new Error('Create or select a journey before saving a chapter.')
+    const payload = {
+      title: draft.title,
+      type: draft.type,
+      subtitle: draft.subtitle,
+      description: draft.description,
+      instructions: draft.instructions,
+      completionMessage: draft.completionMessage,
+      participantRequirement: draft.participantRequirement,
+      requiredUploads: draft.requiredUploads,
+      letter: { ...draft.letter, ...(draft.letter.imageMediaId ? { imageMedia: draft.letter.imageMediaId } : {}) },
+      quiz: draft.quiz,
+      memory: draft.memory,
+      experience: draft.experience,
+      completionRules: draft.completionRules,
+      ...(draft.coverMediaId ? { coverMedia: draft.coverMediaId } : {}),
+      ...(draft.instructionMediaId ? { instructionMedia: draft.instructionMediaId } : {}),
+      ...(draft.flyerMediaId ? { flyerMedia: draft.flyerMediaId } : {})
+    }
+    let savedStage: StageStudioStage
+    if (stageId) {
+      const { data: updatedStage } = await api.patch(`/admin/stages/${stageId}`, payload)
+      savedStage = updatedStage
+      if (editingStage?.status !== 'completed' && draft.status !== editingStage?.status) {
+        await api.patch(`/admin/stages/${stageId}/status`, { status: draft.status })
       }
-    } catch (error: any) {
-      setMessage(operationFailure(error, 'Stage creation', 'Correct any reported fields before retrying; if the request timed out, refresh first to check whether the stage was saved.'))
+    } else {
+      const { data: createdStage } = await api.post('/admin/stages', {
+        journeyId: data.journey._id,
+        ...payload,
+        status: draft.status
+      })
+      savedStage = createdStage
     }
-  }
-  function contentFromForm(form: FormData) {
-    const paragraphs = String(form.get('letterParagraphs') || '').split(/\n\s*\n/).map(value => value.trim()).filter(Boolean)
-    const letter = paragraphs.length || String(form.get('letterHeading') || '').trim()
-      ? { heading: String(form.get('letterHeading') || ''), paragraphs, requiredReadingSeconds: Number(form.get('requiredReadingSeconds')) || 20 }
-      : { heading: '', paragraphs: [], requiredReadingSeconds: Number(form.get('requiredReadingSeconds')) || 20 }
-    let quiz = { questions: [], passingMarks: 0, maxAttempts: 3 } as any
-    const quizJson = String(form.get('quizJson') || '').trim()
-    if (quizJson) {
-      quiz = JSON.parse(quizJson)
-      if (!Array.isArray(quiz.questions)) throw new Error('Quiz JSON must include a questions array.')
-    }
-    return {
-      letter, quiz, participantRequirement: Number(form.get('participantRequirement')) || 0,
-      requiredUploads: Number(form.get('requiredUploads')) || 0
-    }
-  }
-  async function saveStageContent(stageId: string, form: FormData) {
-    const content = contentFromForm(form)
-    await api.patch(`/admin/stages/${stageId}`, {
-      title: form.get('title'), type: form.get('type'), subtitle: form.get('subtitle'), description: form.get('description'),
-      instructions: form.get('instructions'), completionMessage: form.get('completionMessage'),
-      participantRequirement: content.participantRequirement,
-      requiredUploads: content.requiredUploads,
-      letter: { ...content.letter, ...(editingStage?.letter?.imageMediaId ? { imageMedia: editingStage.letter.imageMediaId } : {}) },
-      quiz: content.quiz
-    })
-  }
-  async function saveExistingStage(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!editingStage) return
-    const form = new FormData(event.currentTarget)
-    try {
-      await saveStageContent(editingStage._id, form)
-      setDialog(null)
-      setEditingStage(null)
-      setMessage('Chapter content saved.')
-      await refresh()
-    } catch (error: any) { setMessage(error.response?.data?.message || error.message || 'Could not save this chapter') }
+    await refresh()
+    setMessage(`Chapter ${savedStage.number || editingStage?.number || ''} saved.`.trim())
+    return { _id: String(savedStage._id || stageId) }
   }
   async function openStageEditor(stage: Stage) {
     try {
@@ -943,25 +1057,17 @@ function Admin() {
       setPreviewStage(data.stage)
     } catch (error: any) { setMessage(error.response?.data?.message || 'Could not load chapter preview') }
   }
-  async function uploadStageAsset(event: React.ChangeEvent<HTMLInputElement>, purpose: 'instruction' | 'letter' | 'cover' | 'flyer') {
-    const file = event.target.files?.[0]
-    event.target.value = ''
-    if (!file || !editingStage || !data?.journey?._id) return
+  async function uploadStageAsset(stageId: string, purpose: 'instruction' | 'letter' | 'cover' | 'flyer', file: File) {
+    if (!data?.journey?._id) throw new Error('Create or select a journey before uploading private media.')
     const expectedPrefix = purpose === 'instruction' ? 'video/' : 'image/'
-    if (!file.type.startsWith(expectedPrefix)) { setMessage(`Choose a ${purpose === 'instruction' ? 'video' : 'photo'} file.`); return }
-    if (file.size > 100 * 1024 * 1024) { setMessage('File must be 100 MB or smaller.'); return }
+    if (!file.type.startsWith(expectedPrefix)) throw new Error(`Choose a ${purpose === 'instruction' ? 'video' : 'photo'} file.`)
+    if (file.size > 100 * 1024 * 1024) throw new Error('File must be 100 MB or smaller.')
     setAdminUploadProgress(0)
     try {
-      const asset = await uploadToCloudinary(file, editingStage._id, data.journey._id, setAdminUploadProgress, xhr => { adminUploadRef.current = xhr }, 'admin', purpose)
-      setEditingStage(current => current ? {
-        ...current,
-        ...(purpose === 'instruction' ? { instructionMediaId: asset._id, instructionVideoUrl: asset.secureUrl } : {}),
-        ...(purpose === 'cover' ? { coverMediaId: asset._id, coverImageUrl: asset.secureUrl } : {}),
-        ...(purpose === 'flyer' ? { flyerMediaId: asset._id, flyerUrl: asset.secureUrl } : {}),
-        ...(purpose === 'letter' ? { letter: { ...current.letter, imageMediaId: asset._id, imageUrl: asset.secureUrl } } : {})
-      } : current)
-      setMessage(`${purpose[0].toUpperCase()}${purpose.slice(1)} uploaded privately.`)
-    } catch (error: any) { setMessage(error.message || error.response?.data?.message || 'Upload failed') }
+      return await uploadToCloudinary(file, stageId, data.journey._id, setAdminUploadProgress, xhr => { adminUploadRef.current = xhr }, 'admin', purpose)
+    } catch (error: any) {
+      throw new Error(error.response?.data?.message || error.message || 'Upload failed.')
+    }
     finally { setAdminUploadProgress(null); adminUploadRef.current = null }
   }
   async function setJourneyStatus(status: 'active' | 'paused') {
@@ -1338,7 +1444,6 @@ function Admin() {
     const matchesFilter = adminMediaFilter === 'all' || adminMediaFilter === asset.resourceType || adminMediaFilter === asset.approvalStatus
     return matchesText && matchesFilter
   }), [currentMedia, adminMediaQuery, adminMediaFilter])
-  const currentQuiz = editingStage?.quiz?.questions?.length ? JSON.stringify(editingStage.quiz, null, 2) : ''
   const hasPublishedStage = Boolean(data?.stages?.some((stage: Stage) => stage.status === 'active'))
   const hasLiveInvitation = currentInvitations.some((invitation: any) => !invitation.revokedAt && !invitation.usedAt && (!invitation.expiresAt || new Date(invitation.expiresAt) > new Date()))
   const invitationScanCount = currentInvitations.reduce((total: number, invitation: any) => total + (invitation.scans?.length || 0), 0)
@@ -1362,36 +1467,21 @@ function Admin() {
     {message && <div className="notice" role="status">{message}<button onClick={() => setMessage('')} aria-label="Dismiss">×</button></div>}
     {data && !data.configuration?.cloudinaryConfigured && <div className="notice" role="status">Cloudinary is not configured. Media upload and playback are unavailable until private Cloudinary credentials are added to the server environment.</div>}
     {previewStage && <StagePreview stage={previewStage} onClose={() => setPreviewStage(null)} />}
-    {dialog && <div className="dialog-backdrop"><form className="dialog-card editor-card" onSubmit={dialog === 'journey' ? createJourney : dialog === 'editJourney' ? saveJourneySettings : dialog === 'editStage' ? saveExistingStage : createStage}>
+    {(dialog === 'stage' || dialog === 'editStage') && data?.journey && <StageStudio
+      initialStage={dialog === 'editStage' ? editingStage : null}
+      onClose={() => { setDialog(null); setEditingStage(null) }}
+      onSave={persistStage}
+      onUpload={uploadStageAsset}
+      uploadProgress={adminUploadProgress}
+    />}
+    {(dialog === 'journey' || dialog === 'editJourney') && <div className="dialog-backdrop"><form className="dialog-card editor-card" onSubmit={dialog === 'journey' ? createJourney : saveJourneySettings}>
       <button type="button" className="dialog-close" onClick={() => { setDialog(null); setEditingStage(null) }} aria-label="Close">×</button>
-      <span className="eyebrow">{dialog === 'journey' ? 'BEGIN A NEW STORY' : dialog === 'editJourney' ? 'JOURNEY SETTINGS' : dialog === 'editStage' ? 'CHAPTER EDITOR' : 'ADD A CHAPTER'}</span><h2>{dialog === 'journey' ? 'Create your journey' : dialog === 'editJourney' ? 'Edit journey details' : dialog === 'editStage' ? 'Edit chapter' : 'Create a stage'}</h2>
-      <label>      {dialog === 'journey' || dialog === 'editJourney' ? 'Journey title' : 'Recipient-facing chapter heading'}<input name="title" defaultValue={dialog === 'editJourney' ? data?.journey?.title : editingStage?.title || ''} required placeholder={dialog === 'journey' ? 'Our Beautiful Secret Journey' : 'The Secret Begins'} /></label>
-      {dialog === 'journey' || dialog === 'editJourney' ? <><label>Recipient name<input name="recipientName" defaultValue={data?.journey?.recipientName || ''} required placeholder="Recipient name" /></label><label>Recipient email<input name="recipientEmail" defaultValue={data?.journey?.recipientEmail || ''} type="email" placeholder="Optional email" /></label>{dialog === 'editJourney' && <label>Minimum family participants<input name="minimumParticipants" type="number" min="1" defaultValue={data?.journey?.settings?.minimumParticipants || 4} /></label>}</> : <>
-        <p className="film-note">Recipient-facing content is configured here and saved to MongoDB. Use “Preview as Recipient” to check the complete experience without recording progress.</p>
-        <label>Stage type<select name="type" defaultValue={editingStage?.type || 'mixed'}><option value="story">Story / letter</option><option value="quiz">Quiz challenge</option><option value="memory">Memory upload</option><option value="mixed">Mixed experience</option></select></label>
-        <label>Subtitle<input name="subtitle" defaultValue={editingStage?.subtitle || ''} placeholder="A little mystery, just for you" /></label>
-        <label>Description<textarea name="description" defaultValue={editingStage?.description || ''} rows={3} placeholder="What awaits in this chapter?" /></label>
-        <label>Instructions shown to recipient<textarea name="instructions" defaultValue={editingStage?.instructions || ''} maxLength={5000} rows={3} placeholder="What should the recipient do in this chapter?" /></label>
-        <label>Completion message<textarea name="completionMessage" defaultValue={editingStage?.completionMessage || ''} maxLength={2000} rows={2} placeholder="A warm message shown after the chapter is approved." /></label>
-        <label>Required approved family participants<input name="participantRequirement" type="number" min="0" defaultValue={editingStage?.participantRequirement ?? 4} /></label>
-        <label>Required recipient uploads<input name="requiredUploads" type="number" min="0" max="20" defaultValue={editingStage?.requiredUploads ?? 0} /></label>
-        {dialog === 'stage' && <label>Initial chapter state<select name="status" defaultValue="draft"><option value="draft">Save as draft</option><option value="active">Publish now</option><option value="locked">Create locked</option></select></label>}
-        {dialog === 'editStage' && editingStage && <>
-          <label>Chapter cover image<input type="file" accept="image/*" onChange={event => uploadStageAsset(event, 'cover')} disabled={adminUploadProgress !== null} /></label>
-          {editingStage.coverImageUrl && <img className="editor-preview" src={editingStage.coverImageUrl} alt="Chapter cover preview" />}
-          <label>Chapter flyer<input type="file" accept="image/*" onChange={event => uploadStageAsset(event, 'flyer')} disabled={adminUploadProgress !== null} /></label>
-          {editingStage.flyerUrl && <img className="editor-preview" src={editingStage.flyerUrl} alt="Chapter flyer preview" />}
-          <label>Instruction video<input type="file" accept="video/mp4,video/quicktime,video/webm" onChange={event => uploadStageAsset(event, 'instruction')} disabled={adminUploadProgress !== null} /></label>
-          {adminUploadProgress !== null && <small className="upload-progress-label">Uploading directly to private storage: {adminUploadProgress}%</small>}
-          {editingStage.instructionVideoUrl && <video className="editor-preview" src={editingStage.instructionVideoUrl} controls playsInline />}
-        </>}
-        <label>Letter heading<input name="letterHeading" defaultValue={editingStage?.letter?.heading || ''} placeholder="A letter for you" /></label>
-        <label>Letter paragraphs<textarea name="letterParagraphs" defaultValue={editingStage?.letter?.paragraphs?.join('\n\n') || ''} rows={5} placeholder="Separate paragraphs with a blank line." /></label>
-        {dialog === 'editStage' && editingStage && <><label>Letter illustration<input type="file" accept="image/*" onChange={event => uploadStageAsset(event, 'letter')} disabled={adminUploadProgress !== null} /></label>{editingStage.letter?.imageUrl && <img className="editor-preview" src={editingStage.letter.imageUrl} alt="Letter illustration preview" />}</>}
-        <label>Minimum reading time (seconds)<input name="requiredReadingSeconds" type="number" min="5" defaultValue={editingStage?.letter?.requiredReadingSeconds || 20} /></label>
-        <label>Quiz configuration (JSON, correct answers stay server-side)<textarea name="quizJson" defaultValue={currentQuiz} rows={9} placeholder={'{"questions":[{"prompt":"Your question","type":"multiple_choice","options":["A","B"],"answer":"A","marks":1}],"passingMarks":1,"maxAttempts":3}'} /></label>
-      </>}
-      <button className="gold-button full" type="submit">{dialog === 'journey' ? 'Create journey' : dialog === 'editJourney' ? 'Save journey details' : dialog === 'editStage' ? 'Save chapter' : 'Add chapter'}</button>
+      <span className="eyebrow">{dialog === 'journey' ? 'BEGIN A NEW STORY' : 'JOURNEY SETTINGS'}</span><h2>{dialog === 'journey' ? 'Create your journey' : 'Edit journey details'}</h2>
+      <label>Journey title<input name="title" defaultValue={dialog === 'editJourney' ? data?.journey?.title : ''} required placeholder="Our Beautiful Secret Journey" /></label>
+      <label>Recipient name<input name="recipientName" defaultValue={data?.journey?.recipientName || ''} required placeholder="Recipient name" /></label>
+      <label>Recipient email<input name="recipientEmail" defaultValue={data?.journey?.recipientEmail || ''} type="email" placeholder="Optional email" /></label>
+      {dialog === 'editJourney' && <label>Minimum family participants<input name="minimumParticipants" type="number" min="1" defaultValue={data?.journey?.settings?.minimumParticipants || 4} /></label>}
+      <button className="gold-button full" type="submit">{dialog === 'journey' ? 'Create journey' : 'Save journey details'}</button>
     </form></div>}
     {qrFormOpen && <div className="dialog-backdrop"><form className="dialog-card editor-card qr-create-card" onSubmit={createQR} aria-labelledby="qr-create-heading"><button type="button" className="dialog-close" onClick={closeQRForm} aria-label="Close">×</button><span className="eyebrow">PRIVATE ACCESS</span><h2 id="qr-create-heading">Create QR invitation</h2><p className="film-note">A private code is generated in this browser. The server stores only its verification hash; share the code separately from the QR.</p><label>Invitation label<input value={qrLabel} onChange={event => setQrLabel(event.target.value)} maxLength={100} required /></label><label>Name shown on the card<input value={qrRecipientName} onChange={event => setQrRecipientName(event.target.value)} maxLength={80} required /></label><label>Card heading<input value={qrHeadline} onChange={event => setQrHeadline(event.target.value)} maxLength={100} required /></label><label>Card message<input value={qrMessage} onChange={event => setQrMessage(event.target.value)} maxLength={140} /></label><label>Date printed on the card<input value={qrPrintedDate} onChange={event => setQrPrintedDate(event.target.value)} maxLength={40} /></label><div className="private-code-panel"><span>Strong private access code</span><strong>{showVerificationCode ? verificationCode : '••••••••••••••••'}</strong><div className="qr-actions"><button type="button" onClick={() => setShowVerificationCode(value => !value)}>{showVerificationCode ? 'Hide code' : 'Reveal code'}</button><button type="button" onClick={copyPrivateAccessCode} disabled={!verificationCode}>Copy code</button></div><small>Generated using browser cryptography. Closing this form clears it; the server stores only a hash.</small></div><button className="small-button qr-code-generate" type="button" onClick={regeneratePrivateCode}>Generate a new strong code</button><label>Expiry date and time (optional)<input type="datetime-local" value={qrExpiry} onChange={event => setQrExpiry(event.target.value)} /></label>{qrError && <p className="error" role="alert">{qrError}</p>}<button className="gold-button full" type="submit" disabled={creatingQR || verificationCode.length < 10}>{creatingQR ? 'Creating invitation…' : 'Generate QR and save invitation'}</button></form></div>}
     {qr && <div className="qr-modal qr-dialog" role="dialog" aria-label="QR invitation"><button className="qr-close" onClick={closeQR} aria-label="Close">×</button><img className="qr-card-preview" src={qr.cardSvg} alt={`Floral invitation card for ${qrRecipientName}`} /><b>{qr.label || 'Private invitation'} · Active</b><small>{qr.expiresAt ? `Expires ${new Date(qr.expiresAt).toLocaleString()}` : 'No expiry'}</small><a href={`${qr.recipientUrl}?preview=1`} target="_blank" rel="noreferrer">Open live recipient link (read-only preview; no scan/claim)</a><div className="private-code-panel"><span>Private access code</span><strong>{showVerificationCode ? verificationCode : '••••••••••••••••'}</strong><div className="qr-actions"><button onClick={() => setShowVerificationCode(value => !value)}>{showVerificationCode ? 'Hide code' : 'Reveal code'}</button><button onClick={copyPrivateAccessCode}>Copy code</button></div><small>This code is held only in this admin page; closing it clears the code. The backend stores only a hash.</small></div><div className="qr-actions"><button onClick={downloadInvitationCard}>Download invitation card PNG</button><a href={qr.cardSvg} download="arisha-new-year-secret-invitation.svg">Card SVG</a><a href={qr.png} download="secret-journey-qr.png">QR PNG</a><a href={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`} download="secret-journey-qr.svg">QR SVG</a><button onClick={copyInvitationLink}>Copy link</button></div><small>Send the card/QR and private code in separate messages.</small></div>}
@@ -1541,21 +1631,33 @@ function AdminHelpRequests({ conversations, onRefresh }: { conversations: any[];
 }
 
 function StagePreview({ stage, onClose }: { stage: Stage; onClose: () => void }) {
+  const stageType = stage.type || 'mixed'
+  const blocks = (stage.experience?.blocks || []).filter(block => block.enabled)
+  const hasBlocks = Boolean(stage.experience?.blocks?.length)
+  const hasLetter = Boolean(stage.letter?.heading || stage.letter?.paragraphs?.length)
+  const showLetter = hasLetter && (stageType === 'story' || stageType === 'mixed' && (!hasBlocks || blocks.some(block => block.type === 'letter')) || stage.completionRules?.requireLetterRead)
+  const showQuiz = Boolean(stage.quiz?.questions?.length) && (stageType === 'quiz' || stageType === 'mixed' && (!hasBlocks || blocks.some(block => block.type === 'quiz')) || !hasBlocks && stageType === 'story' || stage.completionRules?.requireQuizPassed)
+  const showMemory = stageType === 'memory' || stageType === 'mixed' && (!hasBlocks || blocks.some(block => block.type === 'memory')) || Boolean(stage.requiredUploads || stage.participantRequirement || stage.completionRules?.requiredUploads || stage.completionRules?.minimumApprovedParticipants)
+  const interactiveBlocks = blocks.filter(block => !['letter', 'quiz', 'memory'].includes(block.type))
   return <div className="dialog-backdrop stage-backdrop" role="dialog" aria-modal="true" aria-label={`${stage.title} preview`}>
-    <section className="stage-dialog preview-dialog">
+    <section className={`stage-dialog preview-dialog experience-stage experience-${stageType} theme-${stage.experience?.theme || 'midnight'}`} style={{ '--stage-accent': stage.experience?.accentColor || '#d5a74e' } as CSSProperties}>
       <button className="dialog-close" onClick={onClose} aria-label="Close preview">×</button>
       <span className="eyebrow">RECIPIENT PREVIEW · CHAPTER {String(stage.number).padStart(2, '0')}</span>
       <h2>{stage.title}</h2>
+      <span className="experience-type-label">{stageType === 'story' ? 'A STORY TO OPEN' : stageType === 'quiz' ? 'A CHALLENGE TO SOLVE' : stageType === 'memory' ? 'A MEMORY TO GATHER' : 'A CHAPTER OF SURPRISES'}</span>
       {stage.subtitle && <p className="stage-subtitle">{stage.subtitle}</p>}
       {stage.description && <p className="stage-intro">{stage.description}</p>}
+      {stage.experience?.openingText && <p className="experience-opening">{stage.experience.openingText}</p>}
       {stage.instructions && <section className="stage-instructions"><b>Recipient instructions</b><p>{stage.instructions}</p></section>}
       {stage.coverImageUrl && <img className="preview-image" src={stage.coverImageUrl} alt="Chapter cover" />}
       {stage.flyerUrl && <img className="preview-image" src={stage.flyerUrl} alt="Chapter flyer" />}
       {stage.instructionVideoUrl && <video className="preview-image" src={stage.instructionVideoUrl} controls playsInline />}
-      {stage.letter?.heading && <section className="letter-card"><h3>{stage.letter.heading}</h3>{stage.letter.paragraphs?.map((paragraph, index) => <p key={index}>{paragraph}</p>)}</section>}
-      {stage.quiz?.questions?.length ? <section className="quiz-area"><h3>Chapter quiz</h3>{stage.quiz.questions.map((question: any, index: number) => <p key={index}>{index + 1}. {question.prompt}</p>)}</section> : null}
+      {showLetter && <section className="letter-card"><h3>{stage.letter?.heading || 'A letter for you'}</h3>{stage.letter?.greeting && <p>{stage.letter.greeting}</p>}{stage.letter?.paragraphs?.map((paragraph, index) => <p key={index}>{paragraph}</p>)}{stage.letter?.highlights?.map((highlight, index) => <p className="letter-highlight" key={index}>{highlight}</p>)}{stage.letter?.signature && <p>{stage.letter.signature}</p>}</section>}
+      {showQuiz && <section className="quiz-area"><h3>{stageType === 'quiz' ? 'Your chapter challenge' : 'Chapter quiz'}</h3>{stage.quiz?.questions?.map((question: any, index: number) => <p key={question.id || index}>{index + 1}. {question.prompt}</p>)}</section>}
+      {showMemory && <section className="memory-instructions"><span>MEMORY COLLECTION</span><p>{stage.memory?.recipientInstructions || 'Share a photo or video to add a memory to this chapter.'}</p>{stage.memory?.categories?.map(category => <small className="memory-category" key={category.name}>{category.name}</small>)}</section>}
+      {interactiveBlocks.length > 0 && <section className="experience-moments">{interactiveBlocks.map(block => <article className="experience-moment" key={block.id}><span>{block.type.replace(/_/g, ' ')}</span><h3>{block.title || 'A little surprise'}</h3><p>{block.body}</p></article>)}</section>}
       {stage.completionMessage && <section className="completed-note"><b>Completion message</b><p>{stage.completionMessage}</p></section>}
-      <p className="preview-requirements">{stage.requiredUploads || 0} recipient uploads · {stage.participantRequirement || 0} approved family participants · Creator review required</p>
+      <p className="preview-requirements">{stage.completionRules?.requiredUploads ?? stage.requiredUploads ?? 0} recipient uploads · {stage.completionRules?.minimumApprovedParticipants ?? stage.participantRequirement ?? 0} approved family participants · {stage.completionRules?.requireCreatorApproval === false ? 'Automatic completion' : 'Creator review required'}</p>
       <small>This is a read-only content preview; recipient progress, consent, and quiz submissions are not simulated here.</small>
     </section>
   </div>
@@ -1722,6 +1824,14 @@ function RecipientPreview() {
     ? allStages.filter(stage => ['active', 'completed'].includes(stage.status))
     : allStages
   const selectedStage = allStages.find(stage => stage._id === selectedStageId)
+  const selectedType = selectedStage?.type || 'mixed'
+  const selectedBlocks = (selectedStage?.experience?.blocks || []).filter(block => block.enabled)
+  const selectedHasBlocks = Boolean(selectedStage?.experience?.blocks?.length)
+  const selectedHasLetter = Boolean(selectedStage?.letter?.heading || selectedStage?.letter?.paragraphs?.length)
+  const showPreviewLetter = selectedHasLetter && (selectedType === 'story' || selectedType === 'mixed' && (!selectedHasBlocks || selectedBlocks.some(block => block.type === 'letter')) || selectedStage?.completionRules?.requireLetterRead)
+  const showPreviewQuiz = Boolean(selectedStage?.quiz?.questions?.length) && (selectedType === 'quiz' || selectedType === 'mixed' && (!selectedHasBlocks || selectedBlocks.some(block => block.type === 'quiz')) || !selectedHasBlocks && selectedType === 'story' || selectedStage?.completionRules?.requireQuizPassed)
+  const showPreviewMemory = selectedType === 'memory' || selectedType === 'mixed' && (!selectedHasBlocks || selectedBlocks.some(block => block.type === 'memory')) || Boolean(selectedStage?.requiredUploads || selectedStage?.participantRequirement || selectedStage?.completionRules?.requiredUploads || selectedStage?.completionRules?.minimumApprovedParticipants)
+  const selectedInteractiveBlocks = selectedBlocks.filter(block => !['letter', 'quiz', 'memory'].includes(block.type))
 
   function previewFullJourney() {
     setShowPublishedOnly(false)
@@ -1778,16 +1888,16 @@ function RecipientPreview() {
         <section className="preview-stage-grid" aria-label="Journey chapters">
           {visibleStages.map(stage => {
             const locked = !['active', 'completed'].includes(stage.status)
-            return <button className={`memory-card ${locked ? 'locked' : stage.status} ${selectedStageId === stage._id ? 'selected' : ''}`} key={stage._id} onClick={() => setSelectedStageId(stage._id)} aria-pressed={selectedStageId === stage._id}>
-              <div className="card-art" style={stage.coverImageUrl ? { backgroundImage: `linear-gradient(0deg,rgba(0,0,0,.4),rgba(0,0,0,.08)),url("${stage.coverImageUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}>
+            return <button className={`memory-card ${locked ? 'locked' : stage.status} ${selectedStageId === stage._id ? 'selected' : ''}`} key={stage._id} onClick={() => setSelectedStageId(stage._id)} aria-pressed={selectedStageId === stage._id} disabled={locked}>
+              <div className="card-art" style={!locked && stage.coverImageUrl ? { backgroundImage: `linear-gradient(0deg,rgba(0,0,0,.4),rgba(0,0,0,.08)),url("${stage.coverImageUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}>
                 <span>{String(stage.number).padStart(2, '0')}</span>{locked && <LockKeyhole />}
               </div>
-              <div className="card-copy"><span>CHAPTER {String(stage.number).padStart(2, '0')} · {locked ? 'LOCKED' : stage.status.toUpperCase()}</span><h2>{stage.title || 'A surprise is waiting'}</h2><p>{stage.subtitle || (locked ? 'A little surprise is waiting to be unlocked.' : '')}</p></div>
+              <div className="card-copy"><span>CHAPTER {String(stage.number).padStart(2, '0')} · {locked ? 'LOCKED' : stage.status.toUpperCase()}</span><h2>{locked ? 'A surprise is waiting' : stage.title || 'A surprise is waiting'}</h2><p>{locked ? 'Complete the previous chapter to uncover it.' : stage.subtitle || ''}</p></div>
             </button>
           })}
         </section>
         {!visibleStages.length && <p className="empty-state">There are no published chapters to preview yet.</p>}
-        {selectedStage && <section className="preview-stage-detail" aria-live="polite">
+        {selectedStage && <section className={`preview-stage-detail experience-${selectedType} theme-${selectedStage.experience?.theme || 'midnight'}`} aria-live="polite" style={{ '--stage-accent': selectedStage.experience?.accentColor || '#d5a74e' } as CSSProperties}>
           <span className="eyebrow">CHAPTER {String(selectedStage.number).padStart(2, '0')} · {['active', 'completed'].includes(selectedStage.status) ? 'PUBLISHED PREVIEW' : 'LOCKED PREVIEW'}</span>
           <h2>{selectedStage.title || 'A surprise is waiting'}</h2>
           {selectedStage.status === 'locked' || selectedStage.status === 'draft'
@@ -1795,13 +1905,16 @@ function RecipientPreview() {
             : null}
           {selectedStage.subtitle && <p className="stage-subtitle">{selectedStage.subtitle}</p>}
           {selectedStage.description && <p className="stage-intro">{selectedStage.description}</p>}
+          {selectedStage.experience?.openingText && <p className="experience-opening">{selectedStage.experience.openingText}</p>}
           {selectedStage.instructions && <section className="stage-instructions"><b>Instructions</b><p>{selectedStage.instructions}</p></section>}
           {selectedStage.coverImageUrl && <img className="preview-image" src={selectedStage.coverImageUrl} alt="Chapter cover" />}
           {selectedStage.flyerUrl && <img className="preview-image" src={selectedStage.flyerUrl} alt="Chapter flyer" />}
           {selectedStage.instructionVideoUrl && <video className="preview-image" src={selectedStage.instructionVideoUrl} controls playsInline />}
-          {selectedStage.letter?.heading && <section className="letter-card"><h3>{selectedStage.letter.heading}</h3>{selectedStage.letter.imageUrl && <img className="letter-illustration" src={selectedStage.letter.imageUrl} alt="Letter illustration" />}{selectedStage.letter.paragraphs?.map((paragraph: string, index: number) => <p key={index}>{paragraph}</p>)}</section>}
-          {selectedStage.quiz?.questions?.length ? <section className="quiz-area"><h3>Chapter quiz</h3>{selectedStage.quiz.questions.map((question: any, index: number) => <p key={index}>{index + 1}. {question.prompt}</p>)}</section> : null}
-          {(selectedStage.requiredUploads || selectedStage.participantRequirement) ? <p className="preview-requirements">{selectedStage.requiredUploads || 0} recipient uploads · {selectedStage.participantRequirement || 0} approved family participants</p> : null}
+          {showPreviewLetter && <section className="letter-card"><h3>{selectedStage.letter?.heading || 'A letter for you'}</h3>{selectedStage.letter?.imageUrl && <img className="letter-illustration" src={selectedStage.letter.imageUrl} alt="Letter illustration" />}{selectedStage.letter?.greeting && <p>{selectedStage.letter.greeting}</p>}{selectedStage.letter?.paragraphs?.map((paragraph: string, index: number) => <p key={index}>{paragraph}</p>)}{selectedStage.letter?.highlights?.map((highlight: string, index: number) => <p className="letter-highlight" key={index}>{highlight}</p>)}{selectedStage.letter?.signature && <p>{selectedStage.letter.signature}</p>}</section>}
+          {showPreviewQuiz && <section className="quiz-area"><h3>{selectedType === 'quiz' ? 'Your chapter challenge' : 'Chapter quiz'}</h3>{selectedStage.quiz?.questions?.map((question: any, index: number) => <p key={question.id || index}>{index + 1}. {question.prompt}</p>)}</section>}
+          {showPreviewMemory && <section className="memory-instructions"><span>MEMORY COLLECTION</span><p>{selectedStage.memory?.recipientInstructions || 'Share a photo or video to add a memory to this chapter.'}</p>{selectedStage.memory?.categories?.map(category => <small className="memory-category" key={category.name}>{category.name}</small>)}</section>}
+          {selectedInteractiveBlocks.length > 0 && <section className="experience-moments">{selectedInteractiveBlocks.map(block => <article className="experience-moment" key={block.id}><span>{block.type.replace(/_/g, ' ')}</span><h3>{block.title || 'A little surprise'}</h3><p>{block.body}</p></article>)}</section>}
+          {(selectedStage.completionRules?.requiredUploads || selectedStage.requiredUploads || selectedStage.completionRules?.minimumApprovedParticipants || selectedStage.participantRequirement) ? <p className="preview-requirements">{selectedStage.completionRules?.requiredUploads ?? selectedStage.requiredUploads ?? 0} recipient uploads · {selectedStage.completionRules?.minimumApprovedParticipants ?? selectedStage.participantRequirement ?? 0} approved family participants</p> : null}
           {selectedStage.completionMessage && <section className="completed-note"><b>Completion message</b><p>{selectedStage.completionMessage}</p></section>}
         </section>}
         <section className="preview-final-reveal">
@@ -1930,9 +2043,15 @@ function Recipient() {
       {data.journey.giftHuntStatus === 'paused'
         ? <p className="gift-paused">The gift trail is taking a little pause. Your chapters are still ready.</p>
         : ['published', 'completed'].includes(data.journey.giftHuntStatus) && <RecipientGiftHunt journeyId={data.journey._id} />}
-      {stages.length ? <section className="stage-grid">{stages.map((stage, index) => <motion.article className={`memory-card ${stage.status}`} key={stage._id} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: index * 0.08 }}>
-        <div className="card-art" style={stage.coverImageUrl ? { backgroundImage: `linear-gradient(0deg,rgba(0,0,0,.4),rgba(0,0,0,.08)),url("${stage.coverImageUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}><span>{String(stage.number).padStart(2, '0')}</span>{stage.status === 'locked' && <LockKeyhole />}</div><div className="card-copy"><span>CHAPTER {String(stage.number).padStart(2, '0')}</span><h2>{stage.title || 'A chapter awaits'}</h2><p>{stage.subtitle || (stage.status === 'locked' ? 'A secret, not yet revealed' : '')}</p>{stage.status === 'locked' ? <small>Completes the previous chapter</small> : <button className="text-gold" onClick={() => setSelectedStage(stage)}>{stage.status === 'completed' ? 'Revisit chapter' : 'Begin chapter'} <ArrowRight size={15} /></button>}{stage.latestSubmission && <small className="stage-review-status">Review: {stage.latestSubmission.status}</small>}</div>
-      </motion.article>)}</section> : <p className="empty-state recipient-empty">Your creator is still preparing the chapters.</p>}
+      {stages.length ? <>
+        <section className="journey-map" aria-label="Journey chapter map"><ol>{stages.map((stage, index) => <li className={`journey-map-stop ${stage.status}`} key={stage._id}><span className="journey-map-marker">{stage.status === 'completed' ? <Check size={14} /> : stage.status === 'locked' ? <LockKeyhole size={13} /> : String(index + 1).padStart(2, '0')}</span><span><b>Chapter {String(index + 1).padStart(2, '0')}</b><small>{stage.status === 'completed' ? 'Memory kept' : stage.status === 'active' ? 'Ready when you are' : 'A secret awaits'}</small></span></li>)}</ol></section>
+        <section className="stage-grid">{stages.map((stage, index) => {
+          const locked = stage.status === 'locked'
+          return <motion.article className={`memory-card experience-${stage.type || 'mixed'} ${stage.status}`} key={stage._id} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: index * 0.08 }}>
+            <div className="card-art" style={!locked && stage.coverImageUrl ? { backgroundImage: `linear-gradient(0deg,rgba(0,0,0,.4),rgba(0,0,0,.08)),url("${stage.coverImageUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}><span>{String(stage.number).padStart(2, '0')}</span>{locked && <LockKeyhole />}</div><div className="card-copy"><span>CHAPTER {String(stage.number).padStart(2, '0')} · {locked ? 'LOCKED' : stage.type === 'story' ? 'STORY' : stage.type === 'quiz' ? 'CHALLENGE' : stage.type === 'memory' ? 'MEMORY' : 'EXPERIENCE'}</span><h2>{locked ? 'A secret awaits' : stage.title || 'A chapter awaits'}</h2><p>{locked ? 'Complete the previous chapter to uncover it.' : stage.subtitle || ''}</p>{locked ? <small>Unlocks as your journey unfolds</small> : <button className="text-gold" onClick={() => setSelectedStage(stage)}>{stage.status === 'completed' ? 'Revisit chapter' : 'Begin chapter'} <ArrowRight size={15} /></button>}{stage.latestSubmission && <small className="stage-review-status">Review: {stage.latestSubmission.status}</small>}</div>
+          </motion.article>
+        })}</section>
+      </> : <p className="empty-state recipient-empty">Your creator is still preparing the chapters.</p>}
       {data.journey.finalRevealAvailable && <section className="final-reveal-invitation"><span className="eyebrow">A PRIVATE MOMENT, JUST FOR YOU</span><h2>Your final reveal is ready.</h2><Link className="gold-button" to="/recipient/final-reveal">Open your film <ArrowRight size={17} /></Link></section>}
       <MemoryGallery />
       <RecipientHelp journeyId={data.journey._id} stages={stages} />

@@ -1,0 +1,126 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+const app = require('../src/app');
+const { Stage, StageTemplate } = require('../src/models');
+
+const journeyId = new mongoose.Types.ObjectId();
+
+test('legacy stage data remains valid alongside persisted builder configuration', async () => {
+  const legacy = new Stage({
+    journey: journeyId,
+    number: 1,
+    title: 'Legacy chapter',
+    letter: { heading: 'A letter', requiredReadingSeconds: 30 },
+    quiz: { questions: [{ prompt: 'Choose', type: 'multiple_choice', answer: 'yes' }] }
+  });
+  await legacy.validate();
+  assert.equal(legacy.letter.requiredReadingSeconds, 30);
+  assert.equal(legacy.quiz.questions[0].answer, 'yes');
+
+  const configured = new Stage({
+    journey: journeyId,
+    number: 2,
+    title: 'New chapter',
+    experience: {
+      theme: 'lavender',
+      accentColor: '#aabbcc',
+      typography: 'handwritten',
+      transition: 'dissolve',
+      openingText: 'A little surprise',
+      estimatedMinutes: 5,
+      blocks: [{ id: 'welcome', type: 'secret_message', enabled: true }]
+    },
+    memory: { minimumPhotos: 2, categories: [{ name: 'Family', description: 'Together' }] },
+    completionRules: { requireLetterRead: true, requiredUploads: 2 },
+    letter: {
+      greeting: 'Dear you',
+      highlights: ['A favorite day'],
+      quotations: [{ text: 'A kind quote', attribution: 'Someone' }],
+      signature: 'Always',
+      closing: 'With love',
+      handwritten: true,
+      minimumReadingSeconds: 15,
+      requiredReadingSeconds: 20
+    },
+    quiz: {
+      settings: { enableHints: true, shuffleQuestions: true, completionMessage: 'Wonderful!' },
+      questions: [{
+        prompt: 'Choose',
+        type: 'multiple_choice',
+        answer: 'yes',
+        acceptedAnswers: ['yes'],
+        title: 'A title',
+        description: 'A description',
+        explanation: 'Why',
+        difficulty: 'easy',
+        timeLimit: 20,
+        feedback: 'Correct',
+        gradingMode: 'automatic'
+      }]
+    }
+  });
+  await configured.validate();
+  const savedForm = configured.toObject();
+  assert.equal(savedForm.experience.blocks[0].type, 'secret_message');
+  assert.equal(savedForm.memory.categories[0].name, 'Family');
+  assert.equal(savedForm.completionRules.requiredUploads, 2);
+  assert.equal(savedForm.letter.quotations[0].attribution, 'Someone');
+  assert.equal(savedForm.quiz.settings.shuffleQuestions, true);
+  assert.equal(savedForm.quiz.questions[0].explanation, 'Why');
+});
+
+test('invalid stage types, experience values, and malformed question IDs fail validation', async () => {
+  const invalidType = new Stage({ journey: journeyId, number: 1, title: 'Bad', type: 'unsupported' });
+  await assert.rejects(invalidType.validate(), /type/);
+
+  const invalidConfig = new Stage({
+    journey: journeyId, number: 1, title: 'Bad',
+    experience: { theme: 'neon', accentColor: 'red', blocks: [{ id: 'bad', type: 'unknown' }] }
+  });
+  await assert.rejects(invalidConfig.validate());
+
+  const invalidQuestionId = new Stage({
+    journey: journeyId, number: 1, title: 'Bad',
+    quiz: { questions: [{ prompt: 'Bad', type: 'not a valid id' }] }
+  });
+  await assert.rejects(invalidQuestionId.validate());
+
+  const invalidTemplate = new StageTemplate({
+    owner: new mongoose.Types.ObjectId(), name: 'Bad', type: 'unsupported'
+  });
+  await assert.rejects(invalidTemplate.validate());
+});
+
+test('recipient stage serialization strips answer keys recursively and marks unsupported grading for review', () => {
+  const raw = {
+    _id: new mongoose.Types.ObjectId(),
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    quiz: { questions: [{
+      type: 'pair_matching',
+      answer: { left: 'a', right: 'b' },
+      acceptedAnswers: ['a:b'],
+      correctAnswer: 'secret',
+      title: 'Match the pairs'
+    }] },
+    experience: {
+      blocks: [{
+        type: 'content',
+        answer: 'hidden',
+        acceptedAnswers: ['hidden too'],
+        content: { correctAnswers: ['still hidden'] }
+      }]
+    }
+  };
+  const response = app.locals.stageForResponse({ toObject: () => raw }, true);
+  assert.equal(String(response._id), String(raw._id));
+  assert.equal(response.createdAt.toISOString(), raw.createdAt.toISOString());
+  assert.equal(response.quiz.questions[0].answer, undefined);
+  assert.equal(response.quiz.questions[0].acceptedAnswers, undefined);
+  assert.equal(response.quiz.questions[0].correctAnswer, undefined);
+  assert.equal(response.quiz.questions[0].gradingMode, 'manual');
+  assert.equal(response.quiz.questions[0].requiresManualReview, true);
+  assert.equal(response.experience.blocks[0].answer, undefined);
+  assert.equal(response.experience.blocks[0].acceptedAnswers, undefined);
+  assert.equal(response.experience.blocks[0].content.correctAnswers, undefined);
+});
