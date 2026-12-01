@@ -44,15 +44,16 @@ Sessions use an HttpOnly JWT cookie. For cookie-authenticated changes, the API a
 
 ## Vercel
 
-1. Import the repository.
-2. Set the root to the repository.
-3. Add private environment variables (`MONGODB_URI`, `JWT_SECRET`, `ADMIN_SETUP_TOKEN`, `CRON_SECRET`, SMTP settings, `CLIENT_ORIGIN`, and Cloudinary credentials/TTL).
-4. Ensure the project has the required MongoDB, SMTP, and Cloudinary network access.
-5. After owner authorization only, deploy; Vercel Cron schedules run on production deployments.
-6. Verify `/api/health`, `/`, and the protected scheduled worker with a controlled authorized invocation. Never expose the bearer secret in logs or chat.
+1. Import the repository and set the Vercel Root Directory to the repository root (not `client/`).
+2. The root `vercel.json` builds `client/dist`, routes `/api/*` to the root `api/index.js` Express function, and only then applies the frontend SPA fallback. The build installs `server` dependencies before building the client.
+3. Keep `VITE_API_URL` unset for this same-origin setup; the client calls `/api`. Set it only when deliberately using a separately hosted backend.
+4. Add private Vercel environment variables: `MONGODB_URI`, `JWT_SECRET` (at least 32 characters in production), `ADMIN_SETUP_TOKEN`, and `CLIENT_ORIGIN` (the exact HTTPS frontend origin). Configure `CRON_SECRET` for the scheduled mail worker. Add SMTP and Cloudinary variables when those features are enabled.
+5. Ensure the project has the required MongoDB, SMTP, and Cloudinary network access.
+6. After owner authorization only, deploy; Vercel Cron schedules run on production deployments.
+7. Verify `/api/health`, `/api/auth/me` (401 JSON when signed out), login/session/logout, and the protected scheduled worker with a controlled authorized invocation. Never expose credentials or bearer secrets in logs or chat.
 
 ## Local verification status
 
 Current gift-flow verification used synthetic database records and mocked Cloudinary resource metadata. Separately, a real provider expiry check used a generated one-pixel asset and verified the expected status before and after the 60-second expiry; the asset was deleted. Browser video playback was not verified. `ffmpeg`/`ffprobe` are unavailable, so current-environment MP4 rendering was not tested. No production deployment was performed; authenticated admin/recipient browser walkthroughs still require owner sign-in. Keep Cloudinary credentials in the ignored `server/.env`; never paste them into chat or commit them. See [TEST_REPORT.md](./TEST_REPORT.md) and [CLOUDINARY_PRIVATE_MEDIA_SECURITY.md](./CLOUDINARY_PRIVATE_MEDIA_SECURITY.md) for current evidence.
 
-The Express server must be deployed with the included `server/api/index.js` serverless entry. Keep Cloudinary uploads outside Vercel request bodies.
+The root `api/index.js` exports the same Express app used by the server entry point. Keep Cloudinary uploads outside Vercel request bodies. No Render deployment configuration is present in this repository.

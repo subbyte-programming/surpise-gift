@@ -1,15 +1,43 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const jwt = require('jsonwebtoken');
 const request = require('supertest');
+const vercelApi = require('../../api');
 const app = require('../src/app');
 const auth = require('../src/middleware/auth');
 const { getPasswordResetMailConfig } = require('../src/password-reset-mailer');
+
+test('Vercel sends API requests to Express before the SPA fallback', () => {
+  const vercelConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'vercel.json'), 'utf8'));
+
+  assert.deepEqual(vercelConfig.rewrites[0], {
+    source: '/api/:path*',
+    destination: '/api/index.js'
+  });
+  assert.deepEqual(vercelConfig.rewrites[1], {
+    source: '/(.*)',
+    destination: '/index.html'
+  });
+});
 
 test('health endpoint is available', async () => {
   const response = await request(app).get('/api/health');
   assert.equal(response.status, 200);
   assert.equal(response.body.status, 'ok');
+});
+
+test('Vercel API entry returns backend JSON for health and unauthenticated sessions', async () => {
+  const health = await request(vercelApi).get('/api/health');
+  const session = await request(vercelApi).get('/api/auth/me').set('X-Forwarded-For', '203.0.113.90');
+
+  assert.equal(health.status, 200);
+  assert.equal(health.body.status, 'ok');
+  assert.match(health.headers['content-type'], /application\/json/);
+  assert.equal(session.status, 401);
+  assert.equal(session.body.message, 'Authentication required');
+  assert.match(session.headers['content-type'], /application\/json/);
 });
 
 test('rate limiters use the trusted proxy IP and tolerate Forwarded headers', async () => {
