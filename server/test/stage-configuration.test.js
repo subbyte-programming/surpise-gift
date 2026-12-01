@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 const app = require('../src/app');
 const { Stage, StageTemplate } = require('../src/models');
+const { normalizeStageConfig } = require('../src/stage-config');
 
 const journeyId = new mongoose.Types.ObjectId();
 
@@ -68,6 +69,74 @@ test('legacy stage data remains valid alongside persisted builder configuration'
   assert.equal(savedForm.letter.quotations[0].attribution, 'Someone');
   assert.equal(savedForm.quiz.settings.shuffleQuestions, true);
   assert.equal(savedForm.quiz.questions[0].explanation, 'Why');
+});
+
+test('chapter builder configuration persists its quiz settings and strips editor-only fields', async () => {
+  const config = normalizeStageConfig({
+    experience: {
+      theme: 'rose',
+      accentColor: '#c9a46a',
+      typography: 'serif',
+      transition: 'fade',
+      estimatedMinutes: 5,
+      blocks: []
+    },
+    letter: {
+      heading: 'A Thousand Little Reasons',
+      greeting: 'Dear you,',
+      paragraphs: ['A private note.'],
+      highlights: [],
+      signature: '',
+      closing: '',
+      requiredReadingSeconds: 20,
+      imageMediaId: 'editor-only-media-id',
+      imageUrl: 'https://example.invalid/letter.jpg'
+    },
+    quiz: {
+      questions: [{
+        id: 'editor-generated-id',
+        prompt: 'Which moment was ours?',
+        type: 'multiple_choice',
+        options: ['A', 'B'],
+        answer: 'A',
+        correctMessage: 'You remembered.',
+        incorrectMessage: 'Try another memory.'
+      }],
+      passingMarks: 1,
+      maxAttempts: 3,
+      enableHints: true,
+      shuffleQuestions: false,
+      completionMessage: 'A little note after the quiz.'
+    },
+    memory: {
+      categories: [{ name: 'Our Beautiful Moments', description: '' }],
+      deadline: ''
+    },
+    completionRules: {
+      requireLetterRead: false,
+      requireQuizPassed: false,
+      requiredUploads: 0,
+      minimumApprovedParticipants: 0,
+      requireCreatorApproval: true
+    }
+  });
+  const stage = new Stage({
+    journey: journeyId,
+    number: 1,
+    title: 'A Thousand Little Reasons',
+    ...config
+  });
+
+  assert.equal(await app.locals.validateStageConfig(config), null);
+  await stage.validate();
+  assert.equal(stage.quiz.settings.enableHints, true);
+  assert.equal(stage.quiz.settings.shuffleQuestions, false);
+  assert.equal(stage.quiz.settings.completionMessage, 'A little note after the quiz.');
+  assert.notEqual(stage.quiz.questions[0].id, 'editor-generated-id');
+  assert.equal(stage.quiz.questions[0].correctMessage, 'You remembered.');
+  assert.equal(stage.quiz.questions[0].incorrectMessage, 'Try another memory.');
+  assert.equal(stage.letter.imageMediaId, undefined);
+  assert.equal(stage.letter.imageUrl, undefined);
 });
 
 test('invalid stage types, experience values, and malformed question IDs fail validation', async () => {

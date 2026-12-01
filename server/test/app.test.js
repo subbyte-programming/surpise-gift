@@ -3,11 +3,56 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const request = require('supertest');
 const vercelApi = require('../../api');
 const app = require('../src/app');
 const auth = require('../src/middleware/auth');
+const { Notification } = require('../src/models');
 const { getPasswordResetMailConfig } = require('../src/password-reset-mailer');
+
+test('notification records remain backward compatible and accept structured destinations', async () => {
+  const legacy = new Notification({ user: new mongoose.Types.ObjectId(), title: 'Older notification' });
+  const structured = new Notification({
+    user: new mongoose.Types.ObjectId(),
+    title: 'A new chapter is unlocked',
+    type: 'chapter_unlocked',
+    relatedRecordId: new mongoose.Types.ObjectId(),
+    relatedUser: new mongoose.Types.ObjectId(),
+    journey: new mongoose.Types.ObjectId(),
+    stage: new mongoose.Types.ObjectId(),
+    destination: {
+      path: '/recipient',
+      section: 'journey-progress',
+      query: { journeyId: 'a'.repeat(24), recordId: 'b'.repeat(24), stageId: 'c'.repeat(24) }
+    }
+  });
+  const invalidDestination = new Notification({
+    user: new mongoose.Types.ObjectId(),
+    title: 'Unsafe destination',
+    destination: { path: 'https://example.invalid' }
+  });
+
+  await legacy.validate();
+  await structured.validate();
+  await assert.rejects(
+    invalidDestination.validate(),
+    error => Boolean(error.errors['destination.path'])
+  );
+});
+
+test('demo notifications include unread totals', { skip: Boolean(process.env.MONGODB_URI) }, async () => {
+  const login = await request(app)
+    .post('/api/auth/login')
+    .set('X-Forwarded-For', '203.0.113.231')
+    .send({ email: 'admin@example.com', password: 'admin123' });
+  assert.equal(login.status, 200);
+
+  const notifications = await request(app).get('/api/notifications').set('Cookie', login.headers['set-cookie']);
+  assert.equal(notifications.status, 200);
+  assert.deepEqual(notifications.body.notifications, []);
+  assert.equal(notifications.body.unreadCount, 0);
+});
 
 test('Vercel sends API requests to Express before the SPA fallback', () => {
   const vercelConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'vercel.json'), 'utf8'));

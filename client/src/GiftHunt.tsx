@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
+import { useLocation } from 'react-router-dom'
 import { ArrowDown, ArrowRight, ArrowUp, Check, Gift, Image, LockKeyhole, Sparkles, Upload } from 'lucide-react'
 import axios from 'axios'
 import './GiftHunt.css'
@@ -79,6 +80,7 @@ function validateImage(file: File) {
 }
 
 function AdminGiftHunt({ journeyId }: { journeyId: string }) {
+  const location = useLocation()
   const [hunt, setHunt] = useState<Hunt | null>(null)
   const [discoveries, setDiscoveries] = useState<any[]>([])
   const [preview, setPreview] = useState<any>(null)
@@ -96,6 +98,21 @@ function AdminGiftHunt({ journeyId }: { journeyId: string }) {
   useEffect(() => {
     load().catch(error => setError(messageFromError(error, 'Could not load the gift map.')))
   }, [load])
+  useEffect(() => {
+    const params = new URLSearchParams(location.search)
+    if (!hunt || params.get('notificationType') !== 'gift_discovery_review') return
+    const recordId = params.get('recordId')
+    if (!recordId) return
+    const target = document.getElementById(`notification-target-${recordId}`)
+    if (!target) {
+      setError('This gift discovery is no longer available. The gift map is still open.')
+      return
+    }
+    target.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' })
+    target.classList.add('notification-highlight')
+    const timer = window.setTimeout(() => target.classList.remove('notification-highlight'), 2200)
+    return () => window.clearTimeout(timer)
+  }, [discoveries, hunt, location.search])
 
   async function runAction(action: string, operation: () => Promise<void>, success?: string) {
     setBusy(action)
@@ -314,7 +331,7 @@ function AdminGiftHunt({ journeyId }: { journeyId: string }) {
     </div>
     <button className="small-button gift-add-button" disabled={hunt.gifts.length >= 50 || Boolean(busy)} onClick={addGift}><Gift size={15} /> Add another gift</button>
     <section className="gift-review-area"><div className="panel-heading"><div><span>DISCOVERY HISTORY</span><h2>Review recipient confirmations</h2></div></div>
-      {discoveries.length ? discoveries.map(item => <article className="gift-discovery-review" key={item._id}>
+      {discoveries.length ? discoveries.map(item => <article className="gift-discovery-review" id={`notification-target-${item._id}`} key={item._id}>
         <div><b>Gift {item.gift?.number}: {item.gift?.name}</b><small>{item.recipient?.name} · {item.status} · {new Date(item.confirmedAt).toLocaleString()}</small></div>
         {item.proofMedia?.secureUrl && <img src={item.proofMedia.secureUrl} alt="Recipient gift proof" />}
         {item.reviewMessage && <p>{item.reviewMessage}</p>}
@@ -334,6 +351,7 @@ function AdminGiftHunt({ journeyId }: { journeyId: string }) {
 }
 
 function RecipientGiftHunt({ journeyId }: { journeyId: string }) {
+  const location = useLocation()
   const [data, setData] = useState<any>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -353,6 +371,19 @@ function RecipientGiftHunt({ journeyId }: { journeyId: string }) {
   useEffect(() => {
     refresh().catch(error => setError(messageFromError(error, 'The gift hunt could not be loaded.')))
   }, [refresh, journeyId])
+  useEffect(() => {
+    const giftId = new URLSearchParams(location.search).get('giftId')
+    if (!data || !giftId) return
+    const target = document.getElementById(`notification-target-${giftId}`)
+    if (!target) {
+      setNotice('That gift is no longer available. Showing your current gift trail.')
+      return
+    }
+    target.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' })
+    target.classList.add('notification-highlight')
+    const timer = window.setTimeout(() => target.classList.remove('notification-highlight'), 2200)
+    return () => window.clearTimeout(timer)
+  }, [data, location.search])
 
   const currentGift = useMemo(() => data?.gifts?.find((gift: any) => gift.discovery?.status !== 'discovered') || null, [data])
   const waitingForReview = currentGift?.discovery?.status === 'pending_review'
@@ -401,7 +432,7 @@ function RecipientGiftHunt({ journeyId }: { journeyId: string }) {
   if (!data && !error) return <section className="gift-hunt-loading" aria-live="polite">Opening your gift map…</section>
   if (error && !data) return <section className="gift-hunt-loading notice" role="alert">{error}</section>
 
-  return <section className="gift-hunt-section" aria-labelledby="gift-hunt-heading">
+  return <section className="gift-hunt-section" id="gift-hunt" aria-labelledby="gift-hunt-heading">
     <div className="gift-hunt-intro"><span className="eyebrow">A PRIVATE TRAIL OF SURPRISES</span><h2 id="gift-hunt-heading">Seven Little Surprises, One Big Story ❤️</h2><p>One clue at a time. Every little moment has been placed here just for you.</p></div>
     {error && <p className="notice gift-error" role="alert">{error}</p>}
     {notice && <p className="gift-notice" role="status">{notice}</p>}
@@ -411,7 +442,7 @@ function RecipientGiftHunt({ journeyId }: { journeyId: string }) {
       {(data?.gifts || []).map((gift: any, index: number) => {
         const complete = gift.discovery?.status === 'discovered'
         const active = gift._id === currentGift?._id
-        return <motion.article className={`gift-recipient-card ${complete ? 'complete' : active ? 'current' : 'locked'}`} key={gift._id} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: index * .06 }}>
+        return <motion.article className={`gift-recipient-card ${complete ? 'complete' : active ? 'current' : 'locked'}`} id={`notification-target-${gift._id}`} key={gift._id} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: index * .06 }}>
           <div className="gift-card-marker">{complete ? <Check size={17} /> : active ? <Gift size={17} /> : <LockKeyhole size={16} />}</div>
           <div className="gift-card-content">
             <span className="gift-recipient-number">GIFT {String(gift.number).padStart(2, '0')}</span>

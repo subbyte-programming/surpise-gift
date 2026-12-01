@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { BrowserRouter, Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion'
 import { ArrowRight, Bell, Check, ChevronDown, Eye, EyeOff, FileUp, Film, Heart, Image, LockKeyhole, Menu, Play, Search, Sparkles, Sun, Upload, X } from 'lucide-react'
 import './App.css'
 import { AdminGiftHunt, RecipientGiftHunt } from './GiftHunt'
+import { notificationHref } from './notification-links'
 import { api, apiBaseUrl } from './api'
 import './cinematic-theme.css'
 import Elias from './components/ui/elias-author-hero'
@@ -418,10 +419,12 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
   const [menu, setMenu] = useState(false)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [notifications, setNotifications] = useState<any[]>([])
+  const [unreadCount, setUnreadCount] = useState(0)
   const [notificationError, setNotificationError] = useState('')
   const [logoutError, setLogoutError] = useState('')
   const [profileOpen, setProfileOpen] = useState(false)
   const [activeSection, setActiveSection] = useState(() => window.location.hash.slice(1) || 'overview')
+  const location = useLocation()
   const navigate = useNavigate()
   function navigateSection(event: React.MouseEvent<HTMLAnchorElement>, section: string) {
     setActiveSection(section)
@@ -431,7 +434,13 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
     scrollToHash(event, section)
   }
   async function loadNotifications() {
-    try { const { data } = await api.get('/notifications'); setNotifications(data.notifications || []); setNotificationError('') }
+    try {
+      const { data } = await api.get('/notifications')
+      const items = data.notifications || []
+      setNotifications(items)
+      setUnreadCount(Number.isFinite(data.unreadCount) ? data.unreadCount : items.filter((item: any) => !item.read).length)
+      setNotificationError('')
+    }
     catch (error: any) { setNotificationError(error.response?.data?.message || 'Could not load notifications') }
   }
   useEffect(() => {
@@ -439,6 +448,10 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
     const timer = window.setInterval(loadNotifications, 30000)
     return () => window.clearInterval(timer)
   }, [])
+  useEffect(() => {
+    const section = new URLSearchParams(location.search).get('section') || location.hash.slice(1)
+    if (section) setActiveSection(section)
+  }, [location.hash, location.search])
   useEffect(() => {
     if (!menu) return
     const previousOverflow = document.body.style.overflow
@@ -456,9 +469,22 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
     try { await api.post('/auth/logout'); localStorage.removeItem('sj_user'); localStorage.removeItem('sj_token'); navigate('/login') }
     catch (error: any) { setLogoutError(error.response?.data?.message || 'Could not safely end the session') }
   }
-  async function markRead(id: string) {
-    try { await api.post(`/notifications/${id}/read`); await loadNotifications() }
-    catch (error: any) { setNotificationError(error.response?.data?.message || 'Could not mark notification as read') }
+  function openNotification(item: any) {
+    const destination = notificationHref(item, user.role)
+    if (!item.read) {
+      setNotifications(current => current.map(notification => notification._id === item._id ? { ...notification, read: true } : notification))
+      setUnreadCount(current => Math.max(0, current - 1))
+      void api.post(`/notifications/${item._id}/read`)
+        .then(() => loadNotifications())
+        .catch((error: any) => {
+          setNotificationError(error.response?.data?.message || 'Could not mark notification as read')
+          void loadNotifications()
+        })
+    }
+    setNotificationsOpen(false)
+    setMenu(false)
+    setProfileOpen(false)
+    navigate(destination)
   }
   return <div className="app-shell">
     <aside className={menu ? 'sidebar open' : 'sidebar'} id="primary-navigation" aria-label="Primary navigation">
@@ -477,7 +503,7 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
         <a className={activeSection === 'gift-map' ? 'active' : ''} href="#gift-map" onClick={event => navigateSection(event, 'gift-map')}><span>10</span> The Secret Gift Map</a>
         <a className={activeSection === 'settings' ? 'active' : ''} href="#settings" onClick={event => navigateSection(event, 'settings')}><span>11</span> Settings</a>
         <Link className={window.location.pathname === '/admin/preview' ? 'active' : ''} to="/admin/preview" onClick={() => setMenu(false)}><span>12</span> Surprise Experience</Link>
-        <button className={`sidebar-nav-button ${notificationsOpen ? 'active' : ''}`} aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { setMenu(false); setProfileOpen(false); setNotificationsOpen(true); void loadNotifications() }}><span>13</span> Notifications</button>
+        <button className={`sidebar-nav-button ${notificationsOpen ? 'active' : ''}`} aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { setMenu(false); setProfileOpen(false); setNotificationsOpen(true); void loadNotifications() }}><span>13</span> Notifications{unreadCount > 0 && <b className="notification-count">{unreadCount > 99 ? '99+' : unreadCount}</b>}</button>
         <a className={activeSection === 'help-requests' ? 'active' : ''} href="#help-requests" onClick={event => navigateSection(event, 'help-requests')}><span>14</span> Help requests</a>
       </> : <>
         <Link to="/recipient" onClick={() => setMenu(false)}><span>01</span> My Journey</Link><a href="#journey-progress" onClick={event => { setMenu(false); scrollToHash(event, 'journey-progress') }}><span>02</span> Chapters</a><a href="#gift-hunt" onClick={event => { setMenu(false); scrollToHash(event, 'gift-hunt') }}><span>03</span> Gift Hunt</a><a href="#gallery" onClick={event => { setMenu(false); scrollToHash(event, 'gallery') }}><span>04</span> Memories</a><Link to="/recipient#help-request" onClick={() => setMenu(false)}><span>05</span> I Need a Little Help</Link>
@@ -489,11 +515,11 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
         <button className="small-button" onClick={logout}>Sign out</button>
       </section>}
     </aside>
-    <main className="workspace"><header><button className="menu-button" aria-label={menu ? 'Close navigation' : 'Open navigation'} aria-expanded={menu} aria-controls="primary-navigation" onClick={() => setMenu(open => !open)}>{menu ? <X /> : <Menu />}</button><div className="header-actions"><button className="icon-button" aria-label="Notifications" aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { const opening = !notificationsOpen; setNotificationsOpen(opening); setProfileOpen(false); if (opening) void loadNotifications() }}><Bell size={19} />{notifications.some(item => !item.read) && <i />}</button></div></header>{menu && <button className="sidebar-backdrop" type="button" aria-label="Dismiss navigation overlay" onClick={() => setMenu(false)} />}{logoutError && <div className="notice" role="alert">{logoutError}</div>}{notificationsOpen && <div className="notification-popover" id="notification-popover" role="region" aria-label="Notifications"><div className="panel-heading"><div><span>UPDATES</span><h2>Notifications</h2></div><button className="small-button" onClick={() => setNotificationsOpen(false)}>Close</button></div>{notificationError && <p className="error" role="alert">{notificationError}</p>}{notifications.length ? notifications.map(item => <button className={`notification-item ${item.read ? '' : 'unread'}`} key={item._id} onClick={() => markRead(item._id)}><b>{item.title}</b><span>{item.message}</span><small>{new Date(item.createdAt).toLocaleString()}</small></button>) : <p className="empty-state">No notifications yet.</p>}</div>}{children}</main>
+    <main className="workspace"><header><button className="menu-button" aria-label={menu ? 'Close navigation' : 'Open navigation'} aria-expanded={menu} aria-controls="primary-navigation" onClick={() => setMenu(open => !open)}>{menu ? <X /> : <Menu />}</button><div className="header-actions"><button className="icon-button" aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ''}`} aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { const opening = !notificationsOpen; setNotificationsOpen(opening); setProfileOpen(false); if (opening) void loadNotifications() }}><Bell size={19} />{unreadCount > 0 && <span className="notification-unread-badge">{unreadCount > 99 ? '99+' : unreadCount}</span>}</button></div></header>{menu && <button className="sidebar-backdrop" type="button" aria-label="Dismiss navigation overlay" onClick={() => setMenu(false)} />}{logoutError && <div className="notice" role="alert">{logoutError}</div>}{notificationsOpen && <div className="notification-popover" id="notification-popover" role="region" aria-label="Notifications"><div className="panel-heading"><div><span>UPDATES</span><h2>Notifications</h2></div><button className="small-button" onClick={() => setNotificationsOpen(false)}>Close</button></div>{notificationError && <p className="error" role="alert">{notificationError}</p>}{notifications.length ? notifications.map(item => <button className={`notification-item ${item.read ? '' : 'unread'}`} key={item._id} onClick={() => openNotification(item)}><b>{item.title}</b><span>{item.message}</span><small>{new Date(item.createdAt).toLocaleString()}</small></button>) : <p className="empty-state">No notifications yet.</p>}</div>}{children}</main>
   </div>
 }
 
-function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }: { stage: Stage; journeyId: string; onClose: () => void; onRefresh: () => Promise<void> }) {
+function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh, notificationType, notificationRecordId }: { stage: Stage; journeyId: string; onClose: () => void; onRefresh: () => Promise<void>; notificationType?: string; notificationRecordId?: string }) {
   const [detail, setDetail] = useState<any>(null)
   const [error, setError] = useState('')
   const [letterOpen, setLetterOpen] = useState(false)
@@ -518,10 +544,25 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
   const progressRequestRef = useRef(false)
 
   const loadDetail = useCallback(async () => {
-    try { const { data } = await api.get(`/recipient/stages/${initialStage._id}`); setDetail(data); setError('') }
+    const params: Record<string, string> = {}
+    if (notificationRecordId && ['submission_approved', 'submission_review'].includes(notificationType || '')) params.submissionId = notificationRecordId
+    if (notificationRecordId && notificationType === 'quiz_review') params.attemptId = notificationRecordId
+    try { const { data } = await api.get(`/recipient/stages/${initialStage._id}`, Object.keys(params).length ? { params } : undefined); setDetail(data); setError('') }
     catch (err: any) { setError(err.response?.data?.message || 'Could not load this chapter') }
-  }, [initialStage._id])
+  }, [initialStage._id, notificationRecordId, notificationType])
   useEffect(() => { void loadDetail() }, [loadDetail])
+  useEffect(() => {
+    if (!detail || !notificationRecordId) return
+    const target = document.getElementById(`notification-target-${notificationRecordId}`)
+    if (!target) {
+      if (notificationType === 'participant_review') setError('This family memory is no longer available. The related chapter remains open.')
+      return
+    }
+    target.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' })
+    target.classList.add('notification-highlight')
+    const timer = window.setTimeout(() => target.classList.remove('notification-highlight'), 2200)
+    return () => window.clearTimeout(timer)
+  }, [detail, notificationRecordId])
   useEffect(() => {
     if (!letterOpen) return
     let active = true
@@ -739,7 +780,7 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
         <p>Each person should confirm they agree to share their memory. Ask before adding any photo or video.</p>
         {stage.memory?.participantInstructions && <p className="memory-participant-instructions">{stage.memory.participantInstructions}</p>}
         {stage.memory?.deadline && <p className="memory-deadline">Submission deadline: {new Date(stage.memory.deadline).toLocaleString()}</p>}
-        {detail?.participants?.map((participant: any) => <div className="participant-line" key={participant._id}><span>{participant.nickname || participant.name}</span><small>{participant.status}</small></div>)}
+        {detail?.participants?.map((participant: any) => <div className="participant-line" id={`notification-target-${participant._id}`} key={participant._id}><span>{participant.nickname || participant.name}</span><small>{participant.status}</small></div>)}
         {completed ? <p className="completed-note">This chapter is complete. Its memories are now part of your journey.</p> : <form className="participant-form" onSubmit={addParticipant}><input value={participantName} onChange={event => setParticipantName(event.target.value)} placeholder="Participant name" required /><input value={participantNickname} onChange={event => setParticipantNickname(event.target.value)} placeholder="Nickname (optional)" /><textarea value={participantMessage} onChange={event => setParticipantMessage(event.target.value)} placeholder="A short message (optional)" /><label className="consent-check"><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} />I confirm this participant has consented to share these memories.</label><UploadPicker onChange={selectFiles} busy={busy} progress={uploadProgress} label="Add participant photo or video" /><button className="small-button" disabled={busy || !consent || !participantMedia.length}>Register participant</button></form>}
       </section>}
       {participantsNeeded === 0 && !completed && <section className="upload-area"><div><FileUp /><span><b>Share a memory for this chapter</b><small>Images and videos up to 100 MB are sent directly to private cloud storage.</small></span></div>{stage.memory?.categories?.length > 0 && <div className="memory-categories">{stage.memory.categories.map((category: any) => <span key={category.name} title={category.description}>{category.name}</span>)}</div>}{(requiredUploads > 0 || stage.memory?.minimumPhotos > 0 || stage.memory?.minimumVideos > 0) && <p className="memory-upload-requirements">Ready: {uploads.length}/{requiredUploads} uploads · {photoCount}/{Number(stage.memory?.minimumPhotos || 0)} photos · {videoCount}/{Number(stage.memory?.minimumVideos || 0)} videos</p>}<UploadPicker onChange={selectFiles} busy={busy} progress={uploadProgress} label="Choose photo or video" /></section>}
@@ -807,7 +848,8 @@ function StageExperience({ stage: initialStage, journeyId, onClose, onRefresh }:
       {participantMedia.length > 0 && participantsNeeded > 0 && <p className="upload-summary">{participantMedia.length} participant file(s) ready to register</p>}
       {uploads.length > 0 && <div className="uploaded-list">{uploads.map(asset => <span key={asset._id}>{asset.resourceType === 'video' ? <Film size={14} /> : <Image size={14} />}{asset.title || 'Memory'} <small>{asset.approvalStatus || 'pending review'}</small></span>)}</div>}
       {rejectionReason && <div className="rejection-note"><b>Your moment deserves another try.</b><p>{rejectionReason}</p></div>}
-      {detail?.latestSubmission && <p className="submission-status">Latest submission: <b>{detail.latestSubmission.status}</b></p>}
+      {detail?.latestAttempt && notificationType === 'quiz_review' && <p className="submission-status" id={`notification-target-${detail.latestAttempt._id}`}>Quiz attempt review: <b>{detail.latestAttempt.reviewStatus}</b>{detail.latestAttempt.reviewReason ? ` · ${detail.latestAttempt.reviewReason}` : ''}</p>}
+      {detail?.latestSubmission && <p className="submission-status" id={`notification-target-${detail.latestSubmission._id}`}>Latest submission: <b>{detail.latestSubmission.status}</b></p>}
       {completed && stage.completionMessage && <p className="completed-note">{stage.completionMessage}</p>}
       <div className="stage-actions">{completed ? <><small>This chapter has been approved and completed.</small><Link className="gold-button" to="/recipient">Continue Your Journey <ArrowRight size={17} /></Link></> : canSubmit ? <button className="gold-button" disabled={busy} onClick={submitStage}>{busy ? 'Working…' : creatorApprovalRequired ? 'Submit chapter for review' : 'Complete this chapter'} <ArrowRight size={17} /></button> : <small>{detail?.latestSubmission?.status === 'submitted' || detail?.latestSubmission?.status === 'pending_review' ? 'Your chapter is waiting for the creator’s review.' : 'Complete this chapter’s requirements to submit it.'}</small>}</div>
     </section>
@@ -892,8 +934,12 @@ function createInvitationCardSvg({ recipientName, headline, message, printedDate
 }
 
 function Admin() {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const requestedJourneyId = new URLSearchParams(location.search).get('journeyId') || ''
   const [data, setData] = useState<any>(null)
-  const [selectedJourneyId, setSelectedJourneyId] = useState('')
+  const [selectedJourneyId, setSelectedJourneyId] = useState(() => /^[a-f\d]{24}$/i.test(requestedJourneyId) ? requestedJourneyId : '')
+  const [dashboardLoaded, setDashboardLoaded] = useState(false)
   const [qr, setQr] = useState<{ label: string; recipientUrl: string; svg: string; png: string; cardSvg: string; invitationId: string; expiresAt?: string | null } | null>(null)
   const [qrFormOpen, setQrFormOpen] = useState(false)
   const [qrLabel, setQrLabel] = useState('')
@@ -932,14 +978,22 @@ function Admin() {
   const [adminUploadProgress, setAdminUploadProgress] = useState<number | null>(null)
   const [draggedStageId, setDraggedStageId] = useState<string | null>(null)
   const adminUploadRef = useRef<XMLHttpRequest | null>(null)
-  const pendingSectionRef = useRef(window.location.hash.slice(1))
-  const initialSectionHandledRef = useRef(false)
+  useEffect(() => {
+    if (/^[a-f\d]{24}$/i.test(requestedJourneyId)) setSelectedJourneyId(requestedJourneyId)
+  }, [requestedJourneyId])
   const refresh = useCallback(async () => {
-    const response = await api.get('/admin/dashboard', selectedJourneyId ? { params: { journeyId: selectedJourneyId } } : undefined)
+    setDashboardLoaded(false)
+    const journeyIdToLoad = /^[a-f\d]{24}$/i.test(requestedJourneyId) ? requestedJourneyId : selectedJourneyId
+    const response = await api.get('/admin/dashboard', journeyIdToLoad ? { params: { journeyId: journeyIdToLoad } } : undefined)
     setData(response.data)
     if (response.data.journey?._id) {
+      const notificationParams = new URLSearchParams(location.search)
+      const targetQuizId = notificationParams.get('notificationType') === 'quiz_submitted'
+        && /^[a-f\d]{24}$/i.test(notificationParams.get('recordId') || '')
+        ? notificationParams.get('recordId')
+        : ''
       const [submissionResponse, participantResponse, quizResponse, qrResponse, filmResponse, recipientResponse, mediaResponse, helpResponse] = await Promise.all([
-        api.get('/admin/submissions'), api.get('/admin/participants'), api.get('/admin/quiz-attempts'),
+        api.get('/admin/submissions'), api.get('/admin/participants'), api.get('/admin/quiz-attempts', targetQuizId ? { params: { recordId: targetQuizId } } : undefined),
         api.get('/admin/qr'), api.get(`/admin/final-film/${response.data.journey._id}`),
         api.get('/admin/recipients'), api.get('/admin/media'), api.get('/admin/help')
       ])
@@ -961,24 +1015,43 @@ function Admin() {
       setFilmDurations(Object.fromEntries((saved?.timeline || []).map((item: any) => [String(item.mediaAsset?._id || item.mediaAsset), item.durationSeconds || 6])))
       setFilmTransitions(Object.fromEntries((saved?.timeline || []).map((item: any) => [String(item.mediaAsset?._id || item.mediaAsset), item.transition || 'fade'])))
       setFinalVideoAsset(filmResponse.data.renderedMedia || null)
+      setDashboardLoaded(true)
     } else {
       setSubmissions([]); setParticipantEntries([]); setQuizAttempts([]); setInvitations([]); setRecipients([]); setMedia([]); setHelpConversations([]); setApprovedMedia([]); setSavedFilm(null); setFilmIds([]); setFinalVideoAsset(null)
+      setDashboardLoaded(true)
     }
-  }, [selectedJourneyId])
+  }, [location.search, requestedJourneyId, selectedJourneyId])
   useEffect(() => {
     refresh().catch((error: any) => {
       setData(null)
+      setDashboardLoaded(true)
       setMessage(error.response?.data?.message || 'Could not load the admin dashboard')
     })
   }, [refresh])
   useEffect(() => {
-    if (initialSectionHandledRef.current || !pendingSectionRef.current || (!data && !message)) return
+    const params = new URLSearchParams(location.search)
+    const section = params.get('section') || location.hash.slice(1)
+    const recordId = params.get('recordId') || ''
+    const messageId = params.get('messageId') || ''
+    if (!section || !dashboardLoaded) return
+    const target = messageId
+      ? document.getElementById(`notification-message-${messageId}`)
+      : recordId ? document.getElementById(`notification-target-${recordId}`) : null
+    if (!target && (messageId || recordId)) setMessage('The linked notification record is no longer available. Showing its section.')
+    const sectionElement = document.getElementById(section)
     const frame = window.requestAnimationFrame(() => {
-      document.getElementById(pendingSectionRef.current)?.scrollIntoView({ block: 'start' })
-      initialSectionHandledRef.current = true
+      const element = target || sectionElement
+      element?.scrollIntoView({
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        block: 'center'
+      })
+      if (target) {
+        target.classList.add('notification-highlight')
+        window.setTimeout(() => target.classList.remove('notification-highlight'), 2200)
+      }
     })
     return () => window.cancelAnimationFrame(frame)
-  }, [data, message])
+  }, [dashboardLoaded, location.hash, location.search])
   async function createJourney(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const form = new FormData(e.currentTarget)
@@ -1459,7 +1532,7 @@ function Admin() {
     : message ? 'The dashboard could not load this section. Check the message above and retry.' : 'Your admin workspace is loading.'
   return <>
     <div className="page-heading" id="overview"><div><span className="eyebrow">YOUR PRIVATE CREATOR STUDIO</span><h1>Good evening, {getSession()?.name?.split(' ')[0] || 'Creator'}.</h1></div><div className="heading-actions">
-      {data?.journeys?.length > 1 && <label className="journey-selector">Journey<select aria-label="Select journey" value={selectedJourneyId || data.journey?._id || ''} onChange={event => setSelectedJourneyId(event.target.value)}>{data.journeys.map((journey: any) => <option key={journey._id} value={journey._id}>{journey.title} · {journey.status}</option>)}</select></label>}
+      {data?.journeys?.length > 1 && <label className="journey-selector">Journey<select aria-label="Select journey" value={selectedJourneyId || data.journey?._id || ''} onChange={event => { setSelectedJourneyId(event.target.value); navigate('/admin') }}>{data.journeys.map((journey: any) => <option key={journey._id} value={journey._id}>{journey.title} · {journey.status}</option>)}</select></label>}
       {data?.journey && <button className="small-button" onClick={() => setJourneyStatus(data.journey.status === 'active' ? 'paused' : 'active')}>{data.journey.status === 'active' ? 'Pause journey' : 'Activate journey'}</button>}
       {data?.journey && <button className="gold-button" disabled={data.journey.status !== 'active'} onClick={openQRForm}>{currentInvitations.length ? 'Create another QR invitation' : 'Create QR invitation'}</button>}
       <button className={data?.journey ? 'small-button' : 'gold-button'} onClick={() => setDialog('journey')}>{data?.journey ? 'Create another journey' : 'Create journey'}</button>
@@ -1499,6 +1572,7 @@ function Admin() {
         <div className="letters-quiz-shortcut" id="letters-quizzes"><div><h3>Letters &amp; quizzes</h3><p>Open a chapter editor to create its private letter and quiz.</p></div>{data?.stages?.[0] && <button className="small-button" onClick={() => openStageEditor(data.stages[0])}>Edit first chapter</button>}</div>
         {(data?.stages || []).map((stage: Stage, index: number) => <div
           className={`stage-row ${draggedStageId === stage._id ? 'dragging' : ''}`}
+          id={`notification-target-${stage._id}`}
           key={stage._id}
           draggable
           onDragStart={() => setDraggedStageId(stage._id)}
@@ -1521,13 +1595,13 @@ function Admin() {
         {data && !data.journey && <p className="empty-state">Create a journey to start adding private chapters.</p>}
       </article>
       <article className="panel" id="submissions"><div className="panel-heading"><div><span>WAITING ROOM</span><h2>Submission review</h2></div></div>
-        {currentSubmissions.length ? currentSubmissions.map((submission: any) => <div className="review-card" key={submission._id}><b>{submission.stage?.title || 'Chapter submission'}</b><small>{submission.recipient?.name} · {new Date(submission.createdAt).toLocaleString()} · {submission.status}</small><div className="review-media">{submission.media?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || 'Submission'} />)}</div>{submission.history?.length > 1 && <div className="review-history">{submission.history.map((entry: any, index: number) => <small key={`${entry.status}-${index}`}>{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>}{['submitted', 'pending_review'].includes(submission.status) && <div className="review-actions"><button className="small-button" onClick={() => reviewSubmission(submission._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewSubmission(submission._id, 'rejected')}>Request resubmission</button></div>}</div>) : <p className="empty-state">No submissions received yet.</p>}
+        {currentSubmissions.length ? currentSubmissions.map((submission: any) => <div className="review-card" id={`notification-target-${submission._id}`} key={submission._id}><b>{submission.stage?.title || 'Chapter submission'}</b><small>{submission.recipient?.name} · {new Date(submission.createdAt).toLocaleString()} · {submission.status}</small><div className="review-media">{submission.media?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || 'Submission'} />)}</div>{submission.history?.length > 1 && <div className="review-history">{submission.history.map((entry: any, index: number) => <small key={`${entry.status}-${index}`}>{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>}{['submitted', 'pending_review'].includes(submission.status) && <div className="review-actions"><button className="small-button" onClick={() => reviewSubmission(submission._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewSubmission(submission._id, 'rejected')}>Request resubmission</button></div>}</div>) : <p className="empty-state">No submissions received yet.</p>}
       </article>
     </section>
-    {data?.journey && <section className="panel admin-lower-panel" id="recipients"><div className="panel-heading"><div><span>VERIFIED ACCESS</span><h2>Recipients</h2></div></div>{currentRecipients.length ? currentRecipients.map(recipient => <div className="review-inline" key={recipient._id}><span><b>{recipient.name}</b><small>{recipient.email} · {recipient.journey?.title} · verified {new Date(recipient.verifiedAt).toLocaleDateString()}</small></span><small>{recipient.isActive ? 'Active' : 'Disabled'}</small></div>) : <p className="empty-state">Recipients will appear after verifying an invitation.</p>}</section>}
-    {data?.journey && <section className="panel admin-lower-panel" id="participants"><div className="panel-heading"><div><span>CONSENTED FAMILY MEMORIES</span><h2>Participant approvals</h2></div></div>{currentParticipants.length ? currentParticipants.map((participant: any) => <div className="review-card" key={participant._id}><b>{participant.nickname || participant.name}</b><small>{participant.stage?.title} · {participant.status} · {new Date(participant.createdAt).toLocaleString()}</small><div className="review-media">{participant.mediaAssets?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || participant.name} />)}</div>{participant.status === 'pending' && <div className="review-actions"><button className="small-button" onClick={() => reviewParticipant(participant._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewParticipant(participant._id, 'rejected')}>Reject</button></div>}{participant.history?.map((entry: any, index: number) => <small key={`${entry.status}-${index}`} className="review-history-item">{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>) : <p className="empty-state">Consented family memories will appear here for review.</p>}</section>}
-    {currentQuizAttempts.length > 0 && <section className="panel admin-lower-panel"><div className="panel-heading"><div><span>MANUAL REVIEW</span><h2>Short-answer quiz responses</h2></div></div>{currentQuizAttempts.map((attempt: any) => <div className="review-inline" key={attempt._id}><span><b>{attempt.stage?.title} · {attempt.recipient?.name}</b><small>{attempt.answers.map((answer: any) => String(answer.answer)).join(' · ')}</small></span><button className="small-button" onClick={() => reviewQuiz(attempt._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewQuiz(attempt._id, 'rejected')}>Request retry</button></div>)}</section>}
-    {data?.journey && <section className="panel admin-lower-panel" id="qr"><div className="panel-heading"><div><span>PRIVATE ACCESS</span><h2>My QR Invitations</h2></div><button className="small-button" onClick={openQRForm}>{currentInvitations.length ? 'Create another QR invitation' : 'Generate QR invitation'}</button></div><p className="film-note">You can create multiple separate invitations for this journey. Each gets its own link and private code; existing invitations remain active until they expire or are revoked.</p><div className="qr-workflow" aria-label="QR invitation workflow">{qrWorkflowSteps.map(step => <article className="qr-workflow-step" key={step.title}><b>{step.title}</b><strong>{step.status}</strong><small>{step.detail}</small></article>)}</div>{!hasPublishedStage && data.journey.status !== 'active' && <button className="small-button" onClick={() => void setJourneyStatus('active')}>Activate journey</button>}{!hasPublishedStage && data.journey.status === 'active' && !data.stages.length && <button className="small-button" onClick={() => setDialog('stage')}>Create a stage</button>}{!hasPublishedStage && data.stages.length > 0 && <a className="small-button qr-workflow-action" href="#journeys">Go to stages and publish one</a>}{currentInvitations.length ? currentInvitations.map((invitation: any) => <div className="review-card qr-history-card" key={invitation._id}><b>{invitation.label || invitation.journey?.title || 'Journey invitation'}</b><small>Status: {invitation.revokedAt ? 'revoked' : invitation.usedAt ? 'claimed' : invitation.expiresAt && new Date(invitation.expiresAt) <= new Date() ? 'expired' : 'active'} · {invitation.scans?.length || 0} scan(s) · {invitation.expiresAt ? `expires ${new Date(invitation.expiresAt).toLocaleString()}` : 'no expiry'}</small>{invitation.scans?.map((scan: any, index: number) => <small key={`${scan.at}-${index}`}>Scan {new Date(scan.at).toLocaleString()} · {scan.device}</small>)}{!invitation.revokedAt && !invitation.usedAt && <button className="small-button reject-button" onClick={() => revokeInvitation(invitation._id)}>Revoke</button>}</div>) : <p className="empty-state">{data.journey.status !== 'active' ? 'Activate the journey before creating an invitation.' : !data.stages.length ? 'A QR invitation does not create stages. Create and publish a stage first.' : !hasPublishedStage ? 'Publish an existing stage to create its QR invitation.' : 'No invitations yet. Generate one to view its QR image and share its private access code separately.'}</p>}</section>}
+    {data?.journey && <section className="panel admin-lower-panel" id="recipients"><div className="panel-heading"><div><span>VERIFIED ACCESS</span><h2>Recipients</h2></div></div>{currentRecipients.length ? currentRecipients.map(recipient => <div className="review-inline" id={`notification-target-${recipient._id}`} key={recipient._id}><span><b>{recipient.name}</b><small>{recipient.email} · {recipient.journey?.title} · verified {new Date(recipient.verifiedAt).toLocaleDateString()}</small></span><small>{recipient.isActive ? 'Active' : 'Disabled'}</small></div>) : <p className="empty-state">Recipients will appear after verifying an invitation.</p>}</section>}
+    {data?.journey && <section className="panel admin-lower-panel" id="participants"><div className="panel-heading"><div><span>CONSENTED FAMILY MEMORIES</span><h2>Participant approvals</h2></div></div>{currentParticipants.length ? currentParticipants.map((participant: any) => <div className="review-card" id={`notification-target-${participant._id}`} key={participant._id}><b>{participant.nickname || participant.name}</b><small>{participant.stage?.title} · {participant.status} · {new Date(participant.createdAt).toLocaleString()}</small><div className="review-media">{participant.mediaAssets?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || participant.name} />)}</div>{participant.status === 'pending' && <div className="review-actions"><button className="small-button" onClick={() => reviewParticipant(participant._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewParticipant(participant._id, 'rejected')}>Reject</button></div>}{participant.history?.map((entry: any, index: number) => <small key={`${entry.status}-${index}`} className="review-history-item">{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>) : <p className="empty-state">Consented family memories will appear here for review.</p>}</section>}
+    {currentQuizAttempts.length > 0 && <section className="panel admin-lower-panel" id="notification-quiz-reviews"><div className="panel-heading"><div><span>MANUAL REVIEW</span><h2>Short-answer quiz responses</h2></div></div>{currentQuizAttempts.map((attempt: any) => <div className="review-inline" id={`notification-target-${attempt._id}`} key={attempt._id}><span><b>{attempt.stage?.title} · {attempt.recipient?.name}</b><small>{attempt.answers.map((answer: any) => String(answer.answer)).join(' · ')} · {attempt.reviewStatus}</small></span>{attempt.reviewStatus === 'pending' && <><button className="small-button" onClick={() => reviewQuiz(attempt._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewQuiz(attempt._id, 'rejected')}>Request retry</button></>}</div>)}</section>}
+    {data?.journey && <section className="panel admin-lower-panel" id="qr"><div className="panel-heading"><div><span>PRIVATE ACCESS</span><h2>My QR Invitations</h2></div><button className="small-button" onClick={openQRForm}>{currentInvitations.length ? 'Create another QR invitation' : 'Generate QR invitation'}</button></div><p className="film-note">You can create multiple separate invitations for this journey. Each gets its own link and private code; existing invitations remain active until they expire or are revoked.</p><div className="qr-workflow" aria-label="QR invitation workflow">{qrWorkflowSteps.map(step => <article className="qr-workflow-step" key={step.title}><b>{step.title}</b><strong>{step.status}</strong><small>{step.detail}</small></article>)}</div>{!hasPublishedStage && data.journey.status !== 'active' && <button className="small-button" onClick={() => void setJourneyStatus('active')}>Activate journey</button>}{!hasPublishedStage && data.journey.status === 'active' && !data.stages.length && <button className="small-button" onClick={() => setDialog('stage')}>Create a stage</button>}{!hasPublishedStage && data.stages.length > 0 && <a className="small-button qr-workflow-action" href="#journeys">Go to stages and publish one</a>}    {currentInvitations.length ? currentInvitations.map((invitation: any) => <div className="review-card qr-history-card" id={`notification-target-${invitation._id}`} key={invitation._id}><b>{invitation.label || invitation.journey?.title || 'Journey invitation'}</b><small>Status: {invitation.revokedAt ? 'revoked' : invitation.usedAt ? 'claimed' : invitation.expiresAt && new Date(invitation.expiresAt) <= new Date() ? 'expired' : 'active'} · {invitation.scans?.length || 0} scan(s) · {invitation.expiresAt ? `expires ${new Date(invitation.expiresAt).toLocaleString()}` : 'no expiry'}</small>{invitation.scans?.map((scan: any, index: number) => <small key={`${scan.at}-${index}`}>Scan {new Date(scan.at).toLocaleString()} · {scan.device}</small>)}{!invitation.revokedAt && !invitation.usedAt && <button className="small-button reject-button" onClick={() => revokeInvitation(invitation._id)}>Revoke</button>}</div>) : <p className="empty-state">{data.journey.status !== 'active' ? 'Activate the journey before creating an invitation.' : !data.stages.length ? 'A QR invitation does not create stages. Create and publish a stage first.' : !hasPublishedStage ? 'Publish an existing stage to create its QR invitation.' : 'No invitations yet. Generate one to view its QR image and share its private access code separately.'}</p>}</section>}
     {data?.journey && <section className="panel admin-lower-panel" id="media-gallery"><div className="panel-heading"><div><span>PRIVATE ASSETS</span><h2>Media gallery</h2></div></div>
       <div className="gallery-tools"><label className="gallery-search"><Search size={16} /><input value={adminMediaQuery} onChange={event => setAdminMediaQuery(event.target.value)} placeholder="Search title, chapter, purpose..." aria-label="Search admin media" /></label><label className="gallery-select"><span className="sr-only">Filter assets</span><select value={adminMediaFilter} onChange={event => setAdminMediaFilter(event.target.value)}><option value="all">All statuses and types</option><option value="image">Images</option><option value="video">Videos</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="rejected">Rejected</option></select></label></div>
       {currentMedia.length ? filteredAdminMedia.length ? <div className="gallery-grid">{filteredAdminMedia.map(asset => <article className="gallery-item" key={asset._id}>{asset.resourceType === 'video' ? <video src={asset.secureUrl} controls playsInline /> : <img src={asset.secureUrl} alt={asset.title || 'Journey media'} loading="lazy" />}<b>{asset.title || asset.resourceType}</b><small>{asset.stage?.title || 'Welcome media'} · {asset.approvalStatus}</small>{asset.approvalStatus === 'approved' && <a className="download-link" href={`${apiBaseUrl}/admin/media/${asset._id}/download`}>Download private copy</a>}{asset.approvalStatus === 'approved' && asset.purpose !== 'final-film' && <button className="text-button download-permission" onClick={() => updateDownloadPermission(asset, !asset.downloadAllowed)}>{asset.downloadAllowed ? 'Disable recipient downloads' : 'Allow recipient downloads'}</button>}</article>)}</div> : <p className="empty-state">No media matches those filters.</p> : <p className="empty-state">Media will appear here after Cloudinary is configured and files are uploaded.</p>}</section>}
@@ -1615,9 +1689,9 @@ function AdminHelpRequests({ conversations, onRefresh }: { conversations: any[];
   return <section className="panel admin-lower-panel help-requests-panel" id="help-requests">
     <div className="panel-heading"><div><span>PRIVATE CONVERSATIONS</span><h2>Help requests</h2></div></div>
     {error && <p className="error" role="alert">{error}</p>}
-    {conversations.length ? conversations.map(conversation => <article className="help-conversation" key={conversation._id}>
+    {conversations.length ? conversations.map(conversation => <article className="help-conversation" id={`notification-target-${conversation._id}`} key={conversation._id}>
       <header><span><b>{conversation.recipient?.name || 'Recipient'}</b><small>{conversation.journey?.title} · {conversation.status}</small></span><small>{new Date(conversation.updatedAt).toLocaleString()}</small></header>
-      <div className="help-thread">{conversation.messages.map((message: any) => <div className={`help-message ${message.senderRole}`} key={message._id}>
+      <div className="help-thread">{conversation.messages.map((message: any) => <div className={`help-message ${message.senderRole}`} id={`notification-message-${message._id}`} key={message._id}>
         <b>{message.senderRole === 'admin' ? 'You' : message.senderName}</b>
         {message.stage && <small>Chapter {String(message.stage.number).padStart(2, '0')} · {message.stage.title}</small>}
         <p>{message.body}</p>
@@ -1932,6 +2006,7 @@ function RecipientPreview() {
 }
 
 function RecipientHelp({ journeyId, stages }: { journeyId: string; stages: Stage[] }) {
+  const location = useLocation()
   const [conversation, setConversation] = useState<any>(null)
   const [message, setMessage] = useState('')
   const [stageId, setStageId] = useState<string | null>(null)
@@ -1957,6 +2032,23 @@ function RecipientHelp({ journeyId, stages }: { journeyId: string; stages: Stage
       })
     return () => { active = false }
   }, [])
+  useEffect(() => {
+    if (!conversation) return
+    const params = new URLSearchParams(location.search)
+    const messageId = params.get('messageId') || ''
+    const recordId = params.get('recordId') || ''
+    const target = document.getElementById(messageId
+      ? `notification-message-${messageId}`
+      : recordId ? `notification-target-${recordId}` : '')
+    if (!target) {
+      if (messageId || recordId) setError('That conversation item is no longer available. Showing the current conversation.')
+      return
+    }
+    target.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' })
+    target.classList.add('notification-highlight')
+    const timer = window.setTimeout(() => target.classList.remove('notification-highlight'), 2200)
+    return () => window.clearTimeout(timer)
+  }, [conversation, location.search])
 
   async function sendMessage(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -1994,7 +2086,7 @@ function RecipientHelp({ journeyId, stages }: { journeyId: string; stages: Stage
     <div className="panel-heading"><div><span>PRIVATE SUPPORT</span><h2>I Need a Little Help</h2></div><small>{conversation?.status === 'resolved' ? 'Resolved' : conversation ? 'Conversation open' : 'Private to your creator'}</small></div>
     <p className="film-note">Ask a question about a chapter or tell your creator what went wrong. Only you and your creator can see this conversation.</p>
     {error && <p className="error" role="alert">{error}</p>}
-    {conversation?.messages?.length ? <div className="help-thread recipient-help-thread">{conversation.messages.map((item: any) => <article className={`help-message ${item.senderRole}`} key={item._id}>
+    {conversation?.messages?.length ? <div className="help-thread recipient-help-thread" id={`notification-target-${conversation._id}`}>{conversation.messages.map((item: any) => <article className={`help-message ${item.senderRole}`} id={`notification-message-${item._id}`} key={item._id}>
       <b>{item.senderRole === 'admin' ? 'Your creator' : 'You'}</b>
       {item.stage && <small>Chapter {String(item.stage.number).padStart(2, '0')} · {item.stage.title}</small>}
       <p>{item.body}</p>
@@ -2014,9 +2106,11 @@ function RecipientHelp({ journeyId, stages }: { journeyId: string; stages: Stage
 }
 
 function Recipient() {
+  const location = useLocation()
   const [data, setData] = useState<any>(null)
   const [error, setError] = useState('')
   const [selectedStage, setSelectedStage] = useState<Stage | null>(null)
+  const handledNotificationRef = useRef('')
   useEffect(() => {
     if (!selectedStage) return
     const previousOverflow = document.body.style.overflow
@@ -2036,6 +2130,48 @@ function Recipient() {
   }, [])
   useEffect(() => { void refresh() }, [refresh])
   const stages: Stage[] = data?.stages || []
+  useEffect(() => {
+    if (!data?.stages?.length) return
+    const params = new URLSearchParams(location.search)
+    const stageId = params.get('stageId') || ''
+    const type = params.get('notificationType') || ''
+    if (!['chapter_unlocked', 'submission_approved', 'submission_review', 'quiz_review', 'participant_review'].includes(type)) return
+    const key = `${location.search}:${stageId}`
+    if (!stageId || handledNotificationRef.current === key) return
+    handledNotificationRef.current = key
+    const stage = data.stages.find((item: Stage) => item._id === stageId)
+    if (!stage || !['active', 'completed'].includes(stage.status)) {
+      setError('This chapter is unavailable or still locked. Your journey remains unchanged.')
+      return
+    }
+    setSelectedStage(stage)
+  }, [data?.stages, location.search])
+  useEffect(() => {
+    if (!data) return
+    const params = new URLSearchParams(location.search)
+    const section = params.get('section') || location.hash.slice(1)
+    const type = params.get('notificationType') || ''
+    const recordId = params.get('recordId') || ''
+    const messageId = params.get('messageId') || ''
+    const targetId = messageId
+      ? `notification-message-${messageId}`
+      : type === 'gift_discovery_result' && params.get('giftId')
+        ? `notification-target-${params.get('giftId')}`
+        : recordId ? `notification-target-${recordId}` : ''
+    const frame = window.requestAnimationFrame(() => {
+      const target = targetId ? document.getElementById(targetId) : null
+      const element = target || (section ? document.getElementById(section) : null)
+      element?.scrollIntoView({
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        block: 'center'
+      })
+      if (target) {
+        target.classList.add('notification-highlight')
+        window.setTimeout(() => target.classList.remove('notification-highlight'), 2200)
+      }
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [data, location.hash, location.search])
   const percent = stages.length ? Math.round(stages.filter(stage => stage.status === 'completed').length / stages.length * 100) : 0
   return <><div className="recipient-heading"><span className="eyebrow">YOUR JOURNEY</span><h1>Welcome, {data?.journey?.recipientName || getSession()?.name || 'beautiful soul'}.</h1><p>{data?.journey?.title || 'Your private story is being prepared.'}</p></div>
     {error && <div className="notice" role="alert">{error}</div>}
@@ -2047,7 +2183,7 @@ function Recipient() {
         <section className="journey-map" aria-label="Journey chapter map"><ol>{stages.map((stage, index) => <li className={`journey-map-stop ${stage.status}`} key={stage._id}><span className="journey-map-marker">{stage.status === 'completed' ? <Check size={14} /> : stage.status === 'locked' ? <LockKeyhole size={13} /> : String(index + 1).padStart(2, '0')}</span><span><b>Chapter {String(index + 1).padStart(2, '0')}</b><small>{stage.status === 'completed' ? 'Memory kept' : stage.status === 'active' ? 'Ready when you are' : 'A secret awaits'}</small></span></li>)}</ol></section>
         <section className="stage-grid">{stages.map((stage, index) => {
           const locked = stage.status === 'locked'
-          return <motion.article className={`memory-card experience-${stage.type || 'mixed'} ${stage.status}`} key={stage._id} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: index * 0.08 }}>
+          return <motion.article className={`memory-card experience-${stage.type || 'mixed'} ${stage.status}`} id={`notification-target-${stage._id}`} key={stage._id} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: index * 0.08 }}>
             <div className="card-art" style={!locked && stage.coverImageUrl ? { backgroundImage: `linear-gradient(0deg,rgba(0,0,0,.4),rgba(0,0,0,.08)),url("${stage.coverImageUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}><span>{String(stage.number).padStart(2, '0')}</span>{locked && <LockKeyhole />}</div><div className="card-copy"><span>CHAPTER {String(stage.number).padStart(2, '0')} · {locked ? 'LOCKED' : stage.type === 'story' ? 'STORY' : stage.type === 'quiz' ? 'CHALLENGE' : stage.type === 'memory' ? 'MEMORY' : 'EXPERIENCE'}</span><h2>{locked ? 'A secret awaits' : stage.title || 'A chapter awaits'}</h2><p>{locked ? 'Complete the previous chapter to uncover it.' : stage.subtitle || ''}</p>{locked ? <small>Unlocks as your journey unfolds</small> : <button className="text-gold" onClick={() => setSelectedStage(stage)}>{stage.status === 'completed' ? 'Revisit chapter' : 'Begin chapter'} <ArrowRight size={15} /></button>}{stage.latestSubmission && <small className="stage-review-status">Review: {stage.latestSubmission.status}</small>}</div>
           </motion.article>
         })}</section>
@@ -2056,7 +2192,14 @@ function Recipient() {
       <MemoryGallery />
       <RecipientHelp journeyId={data.journey._id} stages={stages} />
     </>}
-    {selectedStage && data?.journey && <StageExperience stage={selectedStage} journeyId={data.journey._id} onClose={() => setSelectedStage(null)} onRefresh={refresh} />}
+    {selectedStage && data?.journey && <StageExperience
+      stage={selectedStage}
+      journeyId={data.journey._id}
+      onClose={() => setSelectedStage(null)}
+      onRefresh={refresh}
+      notificationType={new URLSearchParams(location.search).get('notificationType') || undefined}
+      notificationRecordId={new URLSearchParams(location.search).get('recordId') || undefined}
+    />}
   </>
 }
 

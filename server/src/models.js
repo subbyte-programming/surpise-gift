@@ -89,6 +89,8 @@ const quizQuestionSchema = new Schema({
   difficulty: { type: String, enum: ['easy', 'medium', 'hard'] },
   timeLimit: { type: Number, min: 0 },
   feedback: String,
+  correctMessage: String,
+  incorrectMessage: String,
   gradingMode: { type: String, enum: ['automatic', 'manual'] },
   requiresManualReview: Boolean
 });
@@ -187,11 +189,30 @@ const submissionSchema = new Schema({
   history: [{ status: String, reason: String, reviewer: Schema.Types.ObjectId, at: { type: Date, default: Date.now } }]
 }, { timestamps: true });
 
+const notificationDestinationSchema = new Schema({
+  path: { type: String, enum: ['/admin', '/recipient', '/recipient/final-reveal'], required: true },
+  section: { type: String, trim: true, maxlength: 80 },
+  query: {
+    journeyId: { type: String, trim: true, maxlength: 80 },
+    recordId: { type: String, trim: true, maxlength: 80 },
+    stageId: { type: String, trim: true, maxlength: 80 },
+    recipientId: { type: String, trim: true, maxlength: 80 },
+    invitationId: { type: String, trim: true, maxlength: 80 },
+    giftId: { type: String, trim: true, maxlength: 80 },
+    messageId: { type: String, trim: true, maxlength: 80 }
+  }
+}, { _id: false });
+
 const notificationSchema = new Schema({
   user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   title: { type: String, required: true },
   message: String,
+  type: { type: String, trim: true, maxlength: 80 },
+  relatedRecordId: { type: Schema.Types.ObjectId },
+  relatedUser: { type: Schema.Types.ObjectId, ref: 'User' },
+  journey: { type: Schema.Types.ObjectId, ref: 'Journey' },
   stage: { type: Schema.Types.ObjectId, ref: 'Stage' },
+  destination: notificationDestinationSchema,
   link: String,
   read: { type: Boolean, default: false }
 }, { timestamps: true });

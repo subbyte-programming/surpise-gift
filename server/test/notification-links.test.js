@@ -1,0 +1,46 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+test('every notification type resolves to its allowlisted role destination', async () => {
+  const { notificationHref, notificationTargets } = await import('../../client/src/notification-links.js');
+  const journeyId = 'a'.repeat(24);
+  const recordId = 'b'.repeat(24);
+
+  for (const [type, target] of Object.entries(notificationTargets)) {
+    const url = new URL(notificationHref({
+      type,
+      destination: {
+        path: target.path,
+        section: target.section,
+        query: { journeyId, recordId }
+      }
+    }, target.role), 'https://journey.example');
+
+    assert.equal(url.pathname, target.path, `${type} path`);
+    assert.equal(url.searchParams.get('notificationType'), type, `${type} query type`);
+    assert.equal(url.searchParams.get('journeyId'), journeyId, `${type} journey context`);
+    assert.equal(url.searchParams.get('recordId'), recordId, `${type} record context`);
+    assert.equal(url.hash, target.section ? `#${target.section}` : '', `${type} section`);
+  }
+});
+
+test('legacy notifications use safe type fallbacks and ignore untrusted destinations', async () => {
+  const { notificationHref } = await import('../../client/src/notification-links.js');
+  global.window = { location: { origin: 'https://journey.example' } };
+  try {
+    assert.equal(
+      notificationHref({ title: 'A recipient asked for help', link: '/admin#help-requests' }, 'admin'),
+      '/admin?notificationType=help_request&section=help-requests#help-requests'
+    );
+    assert.equal(
+      notificationHref({ type: 'invitation_scanned', destination: { path: 'https://evil.example', section: 'qr', query: { recordId: 'invalid' } } }, 'admin'),
+      '/admin?notificationType=invitation_scanned&section=qr#qr'
+    );
+    assert.equal(
+      notificationHref({ type: 'unknown', link: 'https://evil.example/admin#qr' }, 'admin'),
+      '/admin#overview'
+    );
+  } finally {
+    delete global.window;
+  }
+});

@@ -108,6 +108,15 @@ html { scroll-behavior:smooth; }
 @media(max-width:900px){.admin-lower-panel{margin-left:20px;margin-right:20px;padding:18px}.gallery-section{padding:0 20px 30px}.gallery-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:600px){.stage-dialog{padding:26px 18px;max-height:96vh}.reading-footer,.upload-area{align-items:flex-start;flex-direction:column}.reading-footer .small-button,.upload-picker{width:100%;justify-content:center}.gallery-grid{grid-template-columns:1fr}.gallery-item img,.gallery-item video{height:220px}.film-select-list{grid-template-columns:1fr}.admin-lower-panel{margin-left:12px;margin-right:12px;padding:14px}.review-inline{flex-wrap:wrap}.qr-modal{right:12px;bottom:12px}.notification-popover{right:12px;top:56px}.stage-row{gap:8px}.stage-row .small-button{padding:0 8px}.page-heading{flex-wrap:wrap}}
 .qr-workflow{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:9px;margin:6px 0 16px}
+.notification-item{cursor:pointer;transition:background-color .16s ease,transform .16s ease}
+.notification-item:hover{background:#f7f1e5;transform:translateY(-1px)}
+.notification-item:active{background:#efe5d2;transform:translateY(0)}
+.notification-item:focus-visible{outline:2px solid #9a7744;outline-offset:2px}
+.notification-count,.notification-unread-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:10px;background:#8e3141;color:#fff;font-size:10px;font-weight:700}
+.notification-count{margin-left:auto}
+.icon-button .notification-unread-badge{position:absolute;right:-5px;top:-5px}
+.notification-highlight{outline:3px solid #c9a464!important;outline-offset:4px;animation:notification-focus 1.8s ease-out}
+@keyframes notification-focus{0%,35%{box-shadow:0 0 0 8px #c9a46466}100%{box-shadow:0 0 0 0 #c9a46400}}
 .qr-workflow-step{display:flex;flex-direction:column;gap:6px;padding:12px;border:1px solid #e8e1d5;background:#fffdf8}
 .qr-workflow-step b{font-size:11px;color:#403941}
 .qr-workflow-step strong{font-size:11px;color:#52735b}

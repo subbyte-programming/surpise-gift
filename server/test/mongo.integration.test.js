@@ -597,6 +597,29 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.equal(manualAttempt.status, 200);
     assert.equal(manualAttempt.body.passed, false);
     assert.equal(manualAttempt.body.needsReview, true);
+    const pendingQuizNotice = await Notification.findOne({
+      user: adminId, journey: journeyId, type: 'quiz_submitted', relatedRecordId: manualAttempt.body.attemptId
+    });
+    assert.ok(pendingQuizNotice);
+    assert.equal(pendingQuizNotice.destination.section, 'submissions');
+    let targetedQuizAttempts = await request(app)
+      .get(`/api/admin/quiz-attempts?recordId=${manualAttempt.body.attemptId}`).set(adminHeaders);
+    assert.equal(targetedQuizAttempts.status, 200);
+    assert.ok(targetedQuizAttempts.body.attempts.some(attempt => attempt._id === manualAttempt.body.attemptId));
+    response = await request(app).post(`/api/admin/quiz-attempts/${manualAttempt.body.attemptId}/review`).set(adminHeaders)
+      .send({ status: 'approved' });
+    assert.equal(response.status, 200);
+    targetedQuizAttempts = await request(app)
+      .get(`/api/admin/quiz-attempts?recordId=${manualAttempt.body.attemptId}`).set(adminHeaders);
+    assert.ok(targetedQuizAttempts.body.attempts.some(attempt => attempt._id === manualAttempt.body.attemptId));
+    const exactQuizReview = await request(app)
+      .get(`/api/recipient/stages/${stageId}?attemptId=${manualAttempt.body.attemptId}`).set(recipientHeaders);
+    assert.equal(exactQuizReview.status, 200);
+    assert.equal(exactQuizReview.body.latestAttempt._id, manualAttempt.body.attemptId);
+    assert.equal(exactQuizReview.body.latestAttempt.reviewStatus, 'approved');
+    assert.ok(await Notification.exists({
+      user: recipientId, journey: journeyId, type: 'quiz_review', relatedRecordId: manualAttempt.body.attemptId
+    }));
 
     const media = await MediaAsset.create({
       journey: journeyId, stage: stageId, owner: recipientId, cloudinaryPublicId: `integration/${crypto.randomUUID()}`,
@@ -655,11 +678,70 @@ test('production journey flow persists private content and approval in Atlas', {
     response = await request(app).post(`/api/admin/submissions/${resubmission.body._id}/review`).set(adminHeaders)
       .send({ status: 'approved' });
     assert.equal(response.status, 200);
+    const exactSubmissionDetail = await request(app)
+      .get(`/api/recipient/stages/${stageId}?submissionId=${resubmission.body._id}`).set(recipientHeaders);
+    assert.equal(exactSubmissionDetail.status, 200);
+    assert.equal(exactSubmissionDetail.body.latestSubmission._id, resubmission.body._id);
     assert.ok(await Notification.exists({ user: adminId, title: 'Invitation scanned' }));
     assert.ok(await Notification.exists({ user: adminId, title: 'Recipient verified' }));
     assert.ok(await Notification.exists({ user: adminId, title: 'Welcome video completed' }));
     assert.ok(await Notification.exists({ user: adminId, title: 'A chapter was submitted' }));
     assert.ok(await Notification.exists({ _id: testSentinelNotificationId }));
+    for (const [userId, type, path, section] of [
+      [adminId, 'invitation_scanned', '/admin', 'qr'],
+      [adminId, 'recipient_verified', '/admin', 'recipients'],
+      [adminId, 'welcome_video_completed', '/admin', 'recipients'],
+      [adminId, 'submission_submitted', '/admin', 'submissions'],
+      [adminId, 'participant_registered', '/admin', 'participants'],
+      [recipientId, 'participant_review', '/recipient', 'journey-progress'],
+      [recipientId, 'submission_review', '/recipient', 'journey-progress'],
+      [recipientId, 'chapter_unlocked', '/recipient', 'journey-progress']
+    ]) {
+      const notification = await Notification.findOne({ user: userId, journey: journeyId, type });
+      assert.ok(notification, `${type} notification exists`);
+      assert.equal(notification.destination.path, path);
+      assert.equal(notification.destination.section, section);
+      assert.equal(notification.destination.query.journeyId, String(journeyId));
+      assert.ok(notification.relatedRecordId);
+    }
+    const invitationNotification = await Notification.findOne({ user: adminId, journey: journeyId, type: 'invitation_scanned' });
+    const unreadBefore = await Notification.countDocuments({ user: adminId, read: { $ne: true } });
+    const notificationList = await request(app).get('/api/notifications').set(adminHeaders);
+    assert.equal(notificationList.status, 200);
+    assert.equal(notificationList.body.unreadCount, unreadBefore);
+    assert.ok(notificationList.body.notifications.some(item => item._id === String(invitationNotification._id)));
+    const unauthorizedNotificationRead = await request(app)
+      .post(`/api/notifications/${invitationNotification._id}/read`).set(recipientHeaders);
+    assert.equal(unauthorizedNotificationRead.status, 404);
+    const markNotificationRead = await request(app)
+      .post(`/api/notifications/${invitationNotification._id}/read`).set(adminHeaders);
+    assert.equal(markNotificationRead.status, 200);
+    const updatedNotificationList = await request(app).get('/api/notifications').set(adminHeaders);
+    assert.equal(updatedNotificationList.body.unreadCount, unreadBefore - 1);
+    const helpRequest = await request(app).post('/api/recipient/help').set(recipientHeaders)
+      .send({ message: 'Synthetic help request', stageId });
+    assert.equal(helpRequest.status, 201);
+    const conversationId = helpRequest.body.conversation._id;
+    const helpRequestNotice = await Notification.findOne({
+      user: adminId, journey: journeyId, type: 'help_request', relatedRecordId: conversationId
+    });
+    assert.ok(helpRequestNotice);
+    assert.equal(helpRequestNotice.destination.query.recordId, conversationId);
+    const reply = await request(app).post(`/api/admin/help/${conversationId}/messages`).set(adminHeaders)
+      .send({ message: 'Synthetic helpful reply' });
+    assert.equal(reply.status, 200);
+    const replyMessageId = reply.body.conversation.messages.find(item => item.senderRole === 'admin')._id;
+    const helpReplyNotice = await Notification.findOne({
+      user: recipientId, journey: journeyId, type: 'help_reply', relatedRecordId: conversationId
+    });
+    assert.ok(helpReplyNotice);
+    assert.equal(helpReplyNotice.destination.query.messageId, replyMessageId);
+    assert.equal(helpReplyNotice.destination.query.stageId, String(stageId));
+    const resolved = await request(app).post(`/api/admin/help/${conversationId}/resolve`).set(adminHeaders);
+    assert.equal(resolved.status, 200);
+    assert.ok(await Notification.exists({
+      user: recipientId, journey: journeyId, type: 'help_resolved', relatedRecordId: conversationId
+    }));
     const repeatedReview = await request(app).post(`/api/admin/submissions/${resubmission.body._id}/review`).set(adminHeaders)
       .send({ status: 'approved' });
     assert.equal(repeatedReview.status, 409);
@@ -714,6 +796,10 @@ test('production journey flow persists private content and approval in Atlas', {
     const finalRevealJourney = await request(app).get('/api/recipient/journey').set(recipientHeaders);
     assert.equal(finalRevealJourney.body.journey.finalRevealAvailable, true);
     assert.ok(await Notification.exists({ user: recipientId, title: 'Your final reveal is ready' }));
+    const revealNotification = await Notification.findOne({ user: recipientId, journey: journeyId, type: 'final_reveal_ready' });
+    assert.ok(revealNotification);
+    assert.equal(revealNotification.destination.path, '/recipient/final-reveal');
+    assert.equal(revealNotification.destination.query.journeyId, String(journeyId));
 
     const giftHuntUnauthorized = await request(app).get(`/api/admin/gift-hunt/${journeyId}`);
     assert.equal(giftHuntUnauthorized.status, 401);
@@ -831,11 +917,24 @@ test('production journey flow persists private content and approval in Atlas', {
     const firstConfirmation = await request(app).post(`/api/recipient/gift-hunt/${firstGiftId}/confirm`).set(recipientHeaders).send({});
     assert.equal(firstConfirmation.status, 201);
     assert.equal(firstConfirmation.body.discovery.status, 'pending_review');
+    const giftReviewNotice = await Notification.findOne({
+      user: adminId, journey: journeyId, type: 'gift_discovery_review',
+      relatedRecordId: firstConfirmation.body.discovery._id
+    });
+    assert.ok(giftReviewNotice);
+    assert.equal(giftReviewNotice.destination.section, 'gift-map');
+    assert.equal(giftReviewNotice.destination.query.giftId, firstGiftId);
     const duplicateGiftConfirmation = await request(app).post(`/api/recipient/gift-hunt/${firstGiftId}/confirm`).set(recipientHeaders).send({});
     assert.equal(duplicateGiftConfirmation.status, 409);
     const firstApproved = await request(app).post(`/api/admin/gift-hunt/${journeyId}/discoveries/${firstConfirmation.body.discovery._id}/review`)
       .set(adminHeaders).send({ status: 'approved', message: 'Synthetic approval.' });
     assert.equal(firstApproved.status, 200);
+    const giftResultNotice = await Notification.findOne({
+      user: recipientId, journey: journeyId, type: 'gift_discovery_result',
+      relatedRecordId: firstConfirmation.body.discovery._id
+    });
+    assert.ok(giftResultNotice);
+    assert.equal(giftResultNotice.destination.query.giftId, firstGiftId);
     const beforeManualUnlock = await request(app).get('/api/recipient/gift-hunt').set(recipientHeaders);
     assert.equal(beforeManualUnlock.body.gifts.length, 1);
     assert.equal(beforeManualUnlock.body.gifts[0].nextClue, undefined);

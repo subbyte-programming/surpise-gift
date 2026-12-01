@@ -13,10 +13,37 @@ const { createPrivateMediaUrl, getPrivateMediaTtl, hasAssetFormat, reconfirmPriv
 const auth = require('./middleware/auth');
 const { getJwtSecret } = require('./middleware/auth');
 const { connectDatabase } = require('./config/db');
+const { normalizeQuizConfig, normalizeStageConfig } = require('./stage-config');
 const { User, Journey, Stage, StageTemplate, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery } = require('./models');
 
 const app = express();
 app.set('trust proxy', 1);
+const notificationDestinations = {
+  '/admin': new Set(['overview', 'journeys', 'letters-quizzes', 'qr', 'recipients', 'participants', 'media-gallery', 'submissions', 'final-film', 'gift-map', 'settings', 'help-requests']),
+  '/recipient': new Set(['journey-progress', 'gift-hunt', 'help-request'])
+};
+
+function createNotification({
+  user, title, message, type, relatedRecordId, relatedUser, journey, stage,
+  path, section, query = {}
+}) {
+  const isFinalRevealPath = path === '/recipient/final-reveal';
+  if (!Object.prototype.hasOwnProperty.call(notificationDestinations, path) && !isFinalRevealPath) {
+    throw new Error(`Unsupported notification destination: ${path}`);
+  }
+  if (section && !notificationDestinations[path]?.has(section)) {
+    throw new Error(`Unsupported notification section: ${section}`);
+  }
+  const allowedQueryKeys = ['journeyId', 'recordId', 'stageId', 'recipientId', 'invitationId', 'giftId', 'messageId'];
+  const safeQuery = Object.fromEntries(allowedQueryKeys
+    .filter(key => query[key] !== undefined && query[key] !== null)
+    .map(key => [key, String(query[key])]));
+  return Notification.create({
+    user, title, message, type, relatedRecordId, relatedUser, journey, stage,
+    destination: { path, ...(section ? { section } : {}), query: safeQuery },
+    link: `${path}${section ? `#${section}` : ''}`
+  });
+}
 app.use(helmet({
   crossOriginResourcePolicy: false,
   contentSecurityPolicy: {
@@ -276,7 +303,7 @@ const configFieldNames = {
   letter: ['heading', 'paragraphs', 'image', 'imageMedia', 'greeting', 'highlights', 'quotations', 'signature', 'closing', 'handwritten', 'envelope', 'minimumReadingSeconds', 'requiredReadingSeconds'],
   quotations: ['text', 'attribution'],
   quiz: ['questions', 'passingMarks', 'maxAttempts', 'settings'],
-  questions: ['_id', 'prompt', 'type', 'options', 'answer', 'acceptedAnswers', 'marks', 'hint', 'title', 'description', 'explanation', 'difficulty', 'timeLimit', 'feedback', 'gradingMode', 'requiresManualReview'],
+  questions: ['_id', 'prompt', 'type', 'options', 'answer', 'acceptedAnswers', 'marks', 'hint', 'title', 'description', 'explanation', 'difficulty', 'timeLimit', 'feedback', 'correctMessage', 'incorrectMessage', 'gradingMode', 'requiresManualReview'],
   settings: ['enableHints', 'shuffleQuestions', 'completionMessage']
 };
 
@@ -336,15 +363,15 @@ function templateConfigFromInput(config) {
     copied.letter = { ...copied.letter };
     delete copied.letter.imageMedia;
   }
-  if (copied.quiz) copied.quiz = quizWithGradingModes(copied.quiz);
-  return copied;
+  return configForStage(copied);
 }
 
 function quizWithGradingModes(quiz) {
-  if (!isRecord(quiz) || !Array.isArray(quiz.questions)) return quiz;
+  const normalized = normalizeQuizConfig(quiz);
+  if (!isRecord(normalized) || !Array.isArray(normalized.questions)) return normalized;
   return {
-    ...quiz,
-    questions: quiz.questions.map(question => {
+    ...normalized,
+    questions: normalized.questions.map(question => {
       if (!isRecord(question)) return question;
       const autoGraded = ['multiple_choice', 'true_false'].includes(question.type);
       const manual = question.gradingMode === 'manual' || !autoGraded;
@@ -354,9 +381,9 @@ function quizWithGradingModes(quiz) {
 }
 
 function configForStage(config) {
-  const copied = { ...config };
-  if (copied.quiz !== undefined) copied.quiz = quizWithGradingModes(copied.quiz);
-  return copied;
+  const normalized = normalizeStageConfig(config);
+  if (isRecord(normalized) && normalized.quiz !== undefined) normalized.quiz = quizWithGradingModes(normalized.quiz);
+  return normalized;
 }
 
 function stageTemplateForResponse(template) {
@@ -417,12 +444,18 @@ async function approveSubmissionAndUnlock(submission, reviewerId, reason) {
       { $set: { status: 'active' } },
       { returnDocument: 'after' }
     );
-    if (unlockedStage) await Notification.create({
+    if (unlockedStage) await createNotification({
       user: submission.recipient,
       title: 'A new chapter is unlocked',
       message: `${unlockedStage.title} is ready for you.`,
+      type: 'chapter_unlocked',
+      relatedRecordId: unlockedStage._id,
+      relatedUser: submission.recipient,
+      journey: submission.journey,
       stage: unlockedStage._id,
-      link: '/recipient'
+      path: '/recipient',
+      section: 'journey-progress',
+      query: { journeyId: submission.journey, recordId: unlockedStage._id, stageId: unlockedStage._id }
     });
   }
 }
@@ -1341,11 +1374,17 @@ app.post('/api/admin/gift-hunt/:journeyId/discoveries/:discoveryId/review', auth
     hunt.status = 'completed';
     await hunt.save();
   }
-  await Notification.create({
+  await createNotification({
     user: discovery.recipient,
     title: status === 'approved' ? 'A gift discovery was approved' : 'A gift discovery needs another try',
     message: discovery.reviewMessage || (status === 'approved' ? 'Your gift discovery is approved. The next clue is ready.' : 'Your gift discovery was not approved yet. You can try again.'),
-    link: '/recipient'
+    type: 'gift_discovery_result',
+    relatedRecordId: discovery._id,
+    relatedUser: discovery.recipient,
+    journey: discovery.journey,
+    path: '/recipient',
+    section: 'gift-hunt',
+    query: { journeyId: discovery.journey, recordId: discovery._id, giftId: discovery.giftId, recipientId: discovery.recipient }
   });
   res.json({ discovery: { _id: discovery._id, status: discovery.status, reviewMessage: discovery.reviewMessage }, completed });
 });
@@ -1475,11 +1514,17 @@ app.post('/api/recipient/gift-hunt/:giftId/confirm', auth('recipient'), giftDisc
     throw error;
   }
   if (nextStatus === 'pending_review') {
-    await Notification.create({
+    await createNotification({
       user: context.hunt.admin,
       title: 'A gift discovery needs review',
       message: `Gift ${gift.number} is ready for your approval.`,
-      link: '/admin#gift-map'
+      type: 'gift_discovery_review',
+      relatedRecordId: discovery._id,
+      relatedUser: req.user.id,
+      journey: context.journey._id,
+      path: '/admin',
+      section: 'gift-map',
+      query: { journeyId: context.journey._id, recordId: discovery._id, giftId: gift._id, recipientId: req.user.id }
     });
   } else {
     const allDiscovered = context.gifts.every(item =>
@@ -1974,7 +2019,17 @@ app.post('/api/invitations/:token/scan', async (req, res) => {
       { $push: { scans: { $each: [{ at: now, device }], $slice: -100 } } }
     );
     if (scanRecorded.modifiedCount) {
-      await Notification.create({ user: invitation.journey.admin, title: 'Invitation scanned', message: 'A recipient opened the private journey invitation.', link: '/admin' });
+      await createNotification({
+        user: invitation.journey.admin,
+        title: 'Invitation scanned',
+        message: 'A recipient opened the private journey invitation.',
+        type: 'invitation_scanned',
+        relatedRecordId: invitation._id,
+        journey: invitation.journey._id,
+        path: '/admin',
+        section: 'qr',
+        query: { journeyId: invitation.journey._id, recordId: invitation._id, invitationId: invitation._id }
+      });
     }
     return res.json({
       requiresVerification: true,
@@ -2025,11 +2080,17 @@ app.post('/api/invitations/:token/verify', async (req, res) => {
       { sort: { createdAt: -1 }, returnDocument: 'after' }
     );
     if (!session) return res.status(403).json({ message: 'Scan this invitation before verifying it' });
-    await Notification.create({
+    await createNotification({
       user: invitation.journey.admin,
       title: 'Recipient verified',
       message: `The invitation for ${invitation.journey.recipientName} was claimed.`,
-      link: '/admin#recipients'
+      type: 'recipient_verified',
+      relatedRecordId: user._id,
+      relatedUser: user._id,
+      journey: invitation.journey._id,
+      path: '/admin',
+      section: 'recipients',
+      query: { journeyId: invitation.journey._id, recordId: user._id, recipientId: user._id, invitationId: invitation._id }
     });
     establishSession(res, user);
     return res.json({ user: { id: user._id, name: user.name, email: user.email, role: 'recipient' } });
@@ -2116,11 +2177,17 @@ app.post('/api/recipient/welcome-progress', auth('recipient'), async (req, res) 
     || (session.welcomeVideoProgressSeconds >= durationSeconds - 1 && session.welcomeVideoWatchedSeconds >= durationSeconds * 0.8);
   if (completed && !session.welcomeVideoCompletedAt) {
     session.welcomeVideoCompletedAt = now;
-    await Notification.create({
+    await createNotification({
       user: journey.admin,
       title: 'Welcome video completed',
       message: `${req.user.name} finished the welcome video.`,
-      link: '/admin'
+      type: 'welcome_video_completed',
+      relatedRecordId: session._id,
+      relatedUser: req.user.id,
+      journey: journey._id,
+      path: '/admin',
+      section: 'recipients',
+      query: { journeyId: journey._id, recipientId: req.user.id }
     });
   }
   await session.save();
@@ -2142,16 +2209,28 @@ app.get('/api/recipient/stages/:stageId', auth('recipient'), async (req, res) =>
   if (access.error) return res.status(403).json({ message: access.error });
   const { stage, session } = access;
   if (!['active', 'completed'].includes(stage.status)) return res.status(403).json({ message: 'This chapter is still locked' });
+  if ((req.query.submissionId && !validObjectId(req.query.submissionId))
+    || (req.query.attemptId && !validObjectId(req.query.attemptId))) {
+    return res.status(400).json({ message: 'Notification record ID is invalid' });
+  }
   await ensurePrivateMediaFormats([stage.instructionMedia, stage.coverMedia, stage.flyerMedia, stage.letter?.imageMedia]);
   const [letterProgress, participantCount, participants, submission, latestAttempt] = await Promise.all([
     LetterProgress.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }),
     FamilyParticipant.countDocuments({ journey: session.journey, stage: stage._id, status: 'approved' }),
     FamilyParticipant.find({ journey: session.journey, stage: stage._id }).select('name nickname status personalMessage createdAt').sort({ createdAt: 1 }),
-    Submission.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }).sort({ createdAt: -1 }),
-    QuizAttempt.findOne({ journey: session.journey, stage: stage._id, recipient: req.user.id }).sort({ createdAt: -1 }).select('earnedMarks totalMarks passed reviewStatus attemptNumber')
+    Submission.findOne({
+      journey: session.journey, stage: stage._id, recipient: req.user.id,
+      ...(req.query.submissionId ? { _id: req.query.submissionId } : {})
+    }).sort({ createdAt: -1 }),
+    QuizAttempt.findOne({
+      journey: session.journey, stage: stage._id, recipient: req.user.id,
+      ...(req.query.attemptId ? { _id: req.query.attemptId } : {})
+    }).sort({ createdAt: -1 }).select('earnedMarks totalMarks passed reviewStatus reviewReason attemptNumber')
   ]);
+  if (req.query.submissionId && !submission) return res.status(404).json({ message: 'This chapter submission is unavailable' });
+  if (req.query.attemptId && !latestAttempt) return res.status(404).json({ message: 'This quiz attempt is unavailable' });
   const safeStage = stageForResponse(stage, true);
-  res.json({ stage: safeStage, letterProgress, participantCount, participants, submission, latestAttempt });
+  res.json({ stage: safeStage, letterProgress, participantCount, participants, submission, latestSubmission: submission, latestAttempt });
 });
 
 app.get('/api/recipient/quizzes/:stageId', auth('recipient'), async (req, res) => {
@@ -2254,17 +2333,35 @@ app.post('/api/recipient/stages/:stageId/submit', auth('recipient'), async (req,
   });
   if (!requireCreatorApproval) {
     await approveSubmissionAndUnlock(submission);
-    await Notification.create({
+    await createNotification({
       user: req.user.id,
       title: 'Your moment was approved',
       message: 'Your completed chapter is now part of the private gallery.',
+      type: 'submission_approved',
+      relatedRecordId: submission._id,
+      relatedUser: req.user.id,
+      journey: session.journey,
       stage: stage._id,
-      link: '/recipient'
+      path: '/recipient',
+      section: 'journey-progress',
+      query: { journeyId: session.journey, recordId: submission._id, stageId: stage._id, recipientId: req.user.id }
     });
     return res.status(201).json(submission);
   }
   const journey = await Journey.findById(session.journey).select('admin');
-  if (journey) await Notification.create({ user: journey.admin, title: 'A chapter was submitted', message: `Stage ${stage.number}: ${stage.title} is ready for review.`, stage: stage._id, link: '/admin' });
+  if (journey) await createNotification({
+    user: journey.admin,
+    title: 'A chapter was submitted',
+    message: `Stage ${stage.number}: ${stage.title} is ready for review.`,
+    type: 'submission_submitted',
+    relatedRecordId: submission._id,
+    relatedUser: req.user.id,
+    journey: session.journey,
+    stage: stage._id,
+    path: '/admin',
+    section: 'submissions',
+    query: { journeyId: session.journey, recordId: submission._id, stageId: stage._id, recipientId: req.user.id }
+  });
   res.status(201).json(submission);
 });
 
@@ -2324,7 +2421,19 @@ app.post('/api/recipient/letters/:stageId/progress', auth('recipient'), async (r
     );
     if (canMarkRead && !previousProgress?.markedRead) {
       const journey = await Journey.findById(session.journey).select('admin');
-      if (journey) await Notification.create({ user: journey.admin, title: 'A letter was marked as read', message: `${req.user.name} finished the letter for stage ${stage.number}.`, stage: stage._id, link: '/admin' });
+      if (journey) await createNotification({
+        user: journey.admin,
+        title: 'A letter was marked as read',
+        message: `${req.user.name} finished the letter for stage ${stage.number}.`,
+        type: 'letter_read',
+        relatedRecordId: progress._id,
+        relatedUser: req.user.id,
+        journey: session.journey,
+        stage: stage._id,
+        path: '/admin',
+        section: 'letters-quizzes',
+        query: { journeyId: session.journey, recordId: stage._id, stageId: stage._id, recipientId: req.user.id }
+      });
     }
     return res.json(progress);
   }
@@ -2366,7 +2475,19 @@ app.post('/api/recipient/quizzes/:stageId/attempt', auth('recipient'), async (re
       reviewStatus: needsReview ? 'pending' : 'not_required'
     });
     const journey = await Journey.findById(session.journey).select('admin');
-    if (journey) await Notification.create({ user: journey.admin, title: 'A quiz was submitted', message: needsReview ? 'A short-answer quiz needs manual review.' : `A quiz was graded: ${earnedMarks}/${totalMarks}.`, stage: stage._id, link: '/admin' });
+    if (journey) await createNotification({
+      user: journey.admin,
+      title: 'A quiz was submitted',
+      message: needsReview ? 'A short-answer quiz needs manual review.' : `A quiz was graded: ${earnedMarks}/${totalMarks}.`,
+      type: 'quiz_submitted',
+      relatedRecordId: attempt._id,
+      relatedUser: req.user.id,
+      journey: session.journey,
+      stage: stage._id,
+      path: '/admin',
+      section: 'submissions',
+      query: { journeyId: session.journey, recordId: attempt._id, stageId: stage._id, recipientId: req.user.id }
+    });
     return res.json({ attemptId: attempt._id, earnedMarks, totalMarks, passed, needsReview, attemptNumber: attempt.attemptNumber });
   }
   const totalMarks = 3;
@@ -2418,10 +2539,38 @@ app.post('/api/recipient/participants', auth('recipient'), async (req, res) => {
     duplicate.nickname = nickname;
     duplicate.personalMessage = personalMessage;
     await duplicate.save();
+    const journey = await Journey.findById(duplicate.journey).select('admin');
+    if (journey) await createNotification({
+      user: journey.admin,
+      title: 'A family participant registered',
+      message: `${duplicate.name} registered for chapter ${stage.number}.`,
+      type: 'participant_registered',
+      relatedRecordId: duplicate._id,
+      relatedUser: req.user.id,
+      journey: journey._id,
+      stage: stage._id,
+      path: '/admin',
+      section: 'participants',
+      query: { journeyId: journey._id, recordId: duplicate._id, stageId: stage._id, recipientId: req.user.id }
+    });
     return res.json(duplicate);
   }
   try {
     const participant = await FamilyParticipant.create({ journey: journeyId, stage: stageId, name: name.trim(), normalizedName, nickname, personalMessage, consentConfirmed: true, mediaAssets, history: [{ status: 'pending', mediaAssets }] });
+    const journey = await Journey.findById(journeyId).select('admin');
+    if (journey) await createNotification({
+      user: journey.admin,
+      title: 'A family participant registered',
+      message: `${participant.name} registered for chapter ${stage.number}.`,
+      type: 'participant_registered',
+      relatedRecordId: participant._id,
+      relatedUser: req.user.id,
+      journey: journey._id,
+      stage: stage._id,
+      path: '/admin',
+      section: 'participants',
+      query: { journeyId: journey._id, recordId: participant._id, stageId: stage._id, recipientId: req.user.id }
+    });
     res.status(201).json(participant);
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ message: 'This participant is already registered for this stage' });
@@ -2594,12 +2743,20 @@ app.post('/api/recipient/help', auth('recipient'), helpMessageRateLimit, async (
       { returnDocument: 'after', runValidators: true }
     );
   }
-  await Notification.create({
+  const latestMessage = [...conversation.messages].reverse()
+    .find(item => item.senderRole === 'recipient' && String(item.sender) === String(req.user.id));
+  await createNotification({
     user: journey.admin,
     title: 'A recipient asked for help',
     message: stage ? `${req.user.name} needs help with chapter ${stage.number}.` : `${req.user.name} sent a private help message.`,
+    type: 'help_request',
+    relatedRecordId: conversation._id,
+    relatedUser: req.user.id,
+    journey: journey._id,
     stage: stage?._id,
-    link: '/admin#help-requests'
+    path: '/admin',
+    section: 'help-requests',
+    query: { journeyId: journey._id, recordId: conversation._id, stageId: stage?._id, recipientId: req.user.id, messageId: latestMessage?._id }
   });
   await conversation.populate([
     { path: 'messages.sender', select: 'name role' },
@@ -2650,11 +2807,21 @@ app.post('/api/admin/help/:conversationId/messages', auth('admin'), helpMessageR
   conversation.resolvedAt = undefined;
   conversation.resolvedBy = undefined;
   await conversation.save();
-  await Notification.create({
+  const latestMessage = [...conversation.messages].reverse()
+    .find(item => item.senderRole === 'admin' && String(item.sender) === String(req.user.id));
+  const relatedStage = stage?._id || [...conversation.messages].reverse().find(item => item.stage)?.stage;
+  await createNotification({
     user: conversation.recipient,
     title: 'Your creator replied',
     message: 'There is a new reply in your private help conversation.',
-    link: '/recipient#help-request'
+    type: 'help_reply',
+    relatedRecordId: conversation._id,
+    relatedUser: conversation.recipient,
+    journey: conversation.journey,
+    stage: relatedStage,
+    path: '/recipient',
+    section: 'help-request',
+    query: { journeyId: conversation.journey, recordId: conversation._id, stageId: relatedStage, recipientId: conversation.recipient, messageId: latestMessage?._id }
   });
   await conversation.populate([
     { path: 'messages.sender', select: 'name role' },
@@ -2673,16 +2840,24 @@ app.post('/api/admin/help/:conversationId/resolve', auth('admin'), async (req, r
   const journey = await Journey.findOne({ _id: conversation.journey, admin: req.user.id }).select('_id');
   if (!journey) return res.status(404).json({ message: 'Help conversation not found' });
   const changed = conversation.status !== 'resolved';
+  const relatedStage = [...conversation.messages].reverse().find(item => item.stage)?.stage;
   conversation.status = 'resolved';
   conversation.resolvedAt = new Date();
   conversation.resolvedBy = req.user.id;
   await conversation.save();
   if (changed) {
-    await Notification.create({
+    await createNotification({
       user: conversation.recipient,
       title: 'Your help request was resolved',
       message: 'Your creator marked the private help conversation as resolved.',
-      link: '/recipient#help-request'
+      type: 'help_resolved',
+      relatedRecordId: conversation._id,
+      relatedUser: conversation.recipient,
+      journey: conversation.journey,
+      stage: relatedStage,
+      path: '/recipient',
+      section: 'help-request',
+      query: { journeyId: conversation.journey, recordId: conversation._id, stageId: relatedStage, recipientId: conversation.recipient }
     });
   }
   await conversation.populate([
@@ -2782,12 +2957,18 @@ app.post('/api/admin/participants/:participantId/review', auth('admin'), async (
   await participant.save();
   await MediaAsset.updateMany({ _id: { $in: participant.mediaAssets }, journey: journey._id }, { $set: { approvalStatus: status } });
   const recipientSession = await JourneySession.findOne({ journey: journey._id, verifiedAt: { $exists: true } }).select('recipient');
-  if (recipientSession?.recipient) await Notification.create({
+  if (recipientSession?.recipient) await createNotification({
     user: recipientSession.recipient,
     title: status === 'approved' ? 'A family memory was approved' : 'A family memory needs another try',
     message: status === 'approved' ? `${participant.name}'s memory was added to the journey.` : reason.trim(),
+    type: 'participant_review',
+    relatedRecordId: participant._id,
+    relatedUser: recipientSession.recipient,
+    journey: journey._id,
     stage: participant.stage,
-    link: '/recipient'
+    path: '/recipient',
+    section: 'journey-progress',
+    query: { journeyId: journey._id, recordId: participant._id, stageId: participant.stage, recipientId: recipientSession.recipient }
   });
   res.json(participant);
 });
@@ -2795,8 +2976,15 @@ app.post('/api/admin/participants/:participantId/review', auth('admin'), async (
 app.get('/api/admin/quiz-attempts', auth('admin'), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.json({ attempts: [] });
   const journeys = await Journey.find({ admin: req.user.id }).select('_id');
-  const attempts = await QuizAttempt.find({ journey: { $in: journeys.map(journey => journey._id) }, reviewStatus: 'pending' })
+  const journeyIds = journeys.map(journey => journey._id);
+  const attempts = await QuizAttempt.find({ journey: { $in: journeyIds }, reviewStatus: 'pending' })
     .sort({ createdAt: -1 }).populate('stage', 'number title').populate('recipient', 'name email');
+  if (req.query.recordId && validObjectId(req.query.recordId)
+    && !attempts.some(attempt => String(attempt._id) === String(req.query.recordId))) {
+    const targetAttempt = await QuizAttempt.findOne({ _id: req.query.recordId, journey: { $in: journeyIds } })
+      .populate('stage', 'number title').populate('recipient', 'name email');
+    if (targetAttempt) attempts.push(targetAttempt);
+  }
   res.json({ attempts });
 });
 
@@ -2815,7 +3003,19 @@ app.post('/api/admin/quiz-attempts/:attemptId/review', auth('admin'), async (req
   attempt.reviewedAt = new Date();
   attempt.passed = status === 'approved';
   await attempt.save();
-  await Notification.create({ user: attempt.recipient, title: status === 'approved' ? 'Quiz answer approved' : 'Quiz answer needs another try', message: reason || 'Your short-answer quiz has been reviewed.', stage: attempt.stage, link: '/recipient' });
+  await createNotification({
+    user: attempt.recipient,
+    title: status === 'approved' ? 'Quiz answer approved' : 'Quiz answer needs another try',
+    message: reason || 'Your short-answer quiz has been reviewed.',
+    type: 'quiz_review',
+    relatedRecordId: attempt._id,
+    relatedUser: attempt.recipient,
+    journey: attempt.journey,
+    stage: attempt.stage,
+    path: '/recipient',
+    section: 'journey-progress',
+    query: { journeyId: attempt.journey, recordId: attempt._id, stageId: attempt.stage, recipientId: attempt.recipient }
+  });
   res.json({ id: attempt._id, status, passed: attempt.passed, reviewReason: attempt.reviewReason });
 });
 
@@ -2888,11 +3088,16 @@ app.post('/api/admin/final-film/:journeyId/publish', auth('admin'), async (req, 
   await film.save();
   const recipientSession = await JourneySession.findOne({ journey: journey._id, verifiedAt: { $exists: true } }).select('recipient');
   if (recipientSession?.recipient) {
-    await Notification.create({
+    await createNotification({
       user: recipientSession.recipient,
       title: 'Your final reveal is ready',
       message: 'The creator has published your private final memory film.',
-      link: '/recipient/final-reveal'
+      type: 'final_reveal_ready',
+      relatedRecordId: film._id,
+      relatedUser: recipientSession.recipient,
+      journey: journey._id,
+      path: '/recipient/final-reveal',
+      query: { journeyId: journey._id, recordId: film._id, recipientId: recipientSession.recipient }
     });
   }
   const safeFilm = film.toObject();
@@ -2976,12 +3181,18 @@ app.post('/api/admin/submissions/:id/review', auth('admin'), async (req, res) =>
     await MediaAsset.updateMany({ _id: { $in: submission.media }, stage: submission.stage }, { $set: { approvalStatus: 'rejected' } });
     await submission.save();
   }
-  await Notification.create({
+  await createNotification({
     user: submission.recipient,
     title: status === 'approved' ? 'A moment was approved' : 'Your submission needs another try',
     message: status === 'approved' ? 'Your approved moment is now part of the private gallery.' : reason,
+    type: 'submission_review',
+    relatedRecordId: submission._id,
+    relatedUser: submission.recipient,
+    journey: submission.journey,
     stage: submission.stage,
-    link: '/recipient'
+    path: '/recipient',
+    section: 'journey-progress',
+    query: { journeyId: submission.journey, recordId: submission._id, stageId: submission.stage, recipientId: submission.recipient }
   });
   res.json(submission);
 });
@@ -3027,15 +3238,17 @@ app.get('/api/admin/journeys/:journeyId/export', auth('admin'), async (req, res)
 });
 
 app.get('/api/notifications', auth(), async (req, res) => {
-  if (!process.env.MONGODB_URI) return res.json({ notifications: [
-    { _id: 'n1', title: 'A beautiful moment awaits', message: 'Your next surprise has been prepared.', read: false, createdAt: new Date().toISOString() }
-  ]});
-  const notifications = await Notification.find({ user: req.user.id }).sort({ createdAt: -1 }).limit(50);
-  res.json({ notifications });
+  if (!process.env.MONGODB_URI) return res.json({ notifications: [], unreadCount: 0 });
+  const [notifications, unreadCount] = await Promise.all([
+    Notification.find({ user: req.user.id }).sort({ createdAt: -1 }).limit(50),
+    Notification.countDocuments({ user: req.user.id, read: { $ne: true } })
+  ]);
+  res.json({ notifications, unreadCount });
 });
 
 app.post('/api/notifications/:id/read', auth(), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.json({ read: true });
+  if (!validObjectId(req.params.id)) return res.status(400).json({ message: 'Notification ID is invalid' });
   const notification = await Notification.findOneAndUpdate({ _id: req.params.id, user: req.user.id }, { $set: { read: true } }, { returnDocument: 'after' });
   if (!notification) return res.status(404).json({ message: 'Notification not found' });
   res.json(notification);
@@ -3074,4 +3287,5 @@ app.use((err, req, res, next) => {
 });
 
 app.locals.stageForResponse = stageForResponse;
+app.locals.validateStageConfig = validateStageConfig;
 module.exports = app;
