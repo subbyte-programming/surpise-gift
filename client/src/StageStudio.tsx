@@ -6,9 +6,15 @@ import './StageStudio.css'
 
 export type StageType = 'story' | 'quiz' | 'memory' | 'mixed'
 export type ExperienceBlockType =
+  | 'welcome_screen' | 'cinematic_intro' | 'romantic_letter' | 'story_timeline'
+  | 'photo_gallery' | 'video_message' | 'memory_cards' | 'interactive_quiz'
+  | 'question_answer' | 'family_messages' | 'family_photo_upload'
+  | 'personal_video_upload' | 'secret_message' | 'countdown' | 'puzzle_challenge'
+  | 'gift_reveal' | 'hidden_clue' | 'interactive_map' | 'audio_message'
+  | 'special_animation' | 'chapter_rating' | 'completion_screen'
   | 'letter' | 'quiz' | 'memory' | 'image_gallery' | 'video_reveal' | 'audio_message'
-  | 'secret_message' | 'countdown' | 'riddle' | 'personal_wish' | 'family_message'
-  | 'timeline' | 'hidden_envelope' | 'surprise_reveal' | 'content' | 'celebration'
+  | 'riddle' | 'personal_wish' | 'family_message' | 'timeline'
+  | 'hidden_envelope' | 'surprise_reveal' | 'content' | 'celebration'
 
 export interface ExperienceBlock {
   id: string
@@ -17,6 +23,9 @@ export interface ExperienceBlock {
   body: string
   enabled: boolean
   optional: boolean
+  required: boolean
+  config?: Record<string, unknown>
+  ratingSettings?: Record<string, unknown>
 }
 
 export interface QuizQuestionDraft {
@@ -93,6 +102,10 @@ export interface StageDraft {
     requiredUploads: number
     minimumApprovedParticipants: number
     requireCreatorApproval: boolean
+    requiredBlockIds: string[]
+    ratingRequired: boolean
+    ratingPrompt: string
+    ratingSettings?: Record<string, unknown>
   }
   coverMedia?: string
   coverMediaId?: string
@@ -137,6 +150,7 @@ interface StageStudioProps {
   onClose: () => void
   onSave: (draft: StageDraft, stageId?: string) => Promise<{ _id: string }>
   onUpload: (stageId: string, purpose: 'cover' | 'flyer' | 'instruction' | 'letter', file: File) => Promise<UploadedAsset>
+  onGenerateChapterQR?: (stageId: string) => void
   uploadProgress: number | null
 }
 
@@ -148,6 +162,25 @@ const TYPES: { id: StageType; title: string; subtitle: string; detail: string; i
 ]
 
 const BLOCKS: { id: ExperienceBlockType; title: string; description: string }[] = [
+  { id: 'welcome_screen', title: 'Welcome Screen', description: 'A cinematic opening message.' },
+  { id: 'cinematic_intro', title: 'Cinematic Intro', description: 'A timed animated introduction.' },
+  { id: 'romantic_letter', title: 'Romantic Letter', description: 'A deeply personal long-form letter.' },
+  { id: 'story_timeline', title: 'Story Timeline', description: 'A sequence of meaningful moments.' },
+  { id: 'photo_gallery', title: 'Photo Gallery', description: 'A private curated image gallery.' },
+  { id: 'video_message', title: 'Video Message', description: 'A personal video reveal.' },
+  { id: 'memory_cards', title: 'Memory Cards', description: 'Touchable cards containing memories.' },
+  { id: 'interactive_quiz', title: 'Interactive Quiz', description: 'MCQ, true-false or multi-select activity.' },
+  { id: 'question_answer', title: 'Question & Answer', description: 'A free-text personal response.' },
+  { id: 'family_messages', title: 'Family Messages', description: 'Messages recorded by family members.' },
+  { id: 'family_photo_upload', title: 'Family Photo Upload', description: 'Invite a loved one to upload a photo.' },
+  { id: 'personal_video_upload', title: 'Personal Video Upload', description: 'Invite a private recipient video.' },
+  { id: 'puzzle_challenge', title: 'Puzzle Challenge', description: 'A clue or puzzle before the next moment.' },
+  { id: 'gift_reveal', title: 'Gift Reveal', description: 'Reveal a configured gift or next step.' },
+  { id: 'hidden_clue', title: 'Hidden Clue', description: 'A clue revealed only when unlocked.' },
+  { id: 'interactive_map', title: 'Interactive Map', description: 'An interactive journey map or location.' },
+  { id: 'special_animation', title: 'Special Animation', description: 'Decorative particles or cinematic motion.' },
+  { id: 'chapter_rating', title: 'Chapter Rating', description: 'Stars, emoji and favorite-part feedback.' },
+  { id: 'completion_screen', title: 'Completion Screen', description: 'A personal chapter-complete celebration.' },
   { id: 'letter', title: 'Story / Letter', description: 'A personal note or long-form story.' },
   { id: 'quiz', title: 'Quiz Challenge', description: 'A question for the recipient.' },
   { id: 'memory', title: 'Memory Upload', description: 'Invite a photo, video or family contribution.' },
@@ -254,7 +287,11 @@ const defaultDraft = (): StageDraft => ({
     requireQuizPassed: false,
     requiredUploads: 0,
     minimumApprovedParticipants: 0,
-    requireCreatorApproval: true
+    requireCreatorApproval: true,
+    requiredBlockIds: [],
+    ratingRequired: false,
+    ratingPrompt: 'What was your favorite part?',
+    ratingSettings: {}
   }
 })
 
@@ -275,7 +312,11 @@ function draftFromStage(stage: StageStudioStage | null): StageDraft {
       requireLetterRead: stage.completionRules?.requireLetterRead ?? Boolean(stage.letter?.paragraphs?.length),
       requireQuizPassed: stage.completionRules?.requireQuizPassed ?? Boolean(stage.quiz?.questions?.length),
       requiredUploads: stage.completionRules?.requiredUploads ?? stage.requiredUploads ?? defaults.completionRules.requiredUploads,
-      minimumApprovedParticipants: stage.completionRules?.minimumApprovedParticipants ?? stage.participantRequirement ?? defaults.completionRules.minimumApprovedParticipants
+      minimumApprovedParticipants: stage.completionRules?.minimumApprovedParticipants ?? stage.participantRequirement ?? defaults.completionRules.minimumApprovedParticipants,
+      requiredBlockIds: stage.completionRules?.requiredBlockIds || [],
+      ratingRequired: stage.completionRules?.ratingRequired ?? false,
+      ratingPrompt: stage.completionRules?.ratingPrompt || defaults.completionRules.ratingPrompt,
+      ratingSettings: stage.completionRules?.ratingSettings || {}
     },
     requiredUploads: stage.requiredUploads ?? defaults.requiredUploads,
     participantRequirement: stage.participantRequirement ?? defaults.participantRequirement,
@@ -311,7 +352,7 @@ function moveItem<T>(items: T[], index: number, offset: -1 | 1) {
   return result
 }
 
-function StageStudio({ initialStage, onClose, onSave, onUpload, uploadProgress }: StageStudioProps) {
+function StageStudio({ initialStage, onClose, onSave, onUpload, onGenerateChapterQR, uploadProgress }: StageStudioProps) {
   const [draft, setDraft] = useState(() => draftFromStage(initialStage))
   const [step, setStep] = useState(0)
   const [stageId, setStageId] = useState(initialStage?._id)
@@ -614,6 +655,15 @@ function StageStudio({ initialStage, onClose, onSave, onUpload, uploadProgress }
                 {(draft.type === 'memory' || draft.type === 'mixed') && <label className="completion-number">Required recipient uploads<input type="number" min={0} max={20} value={draft.completionRules.requiredUploads} onChange={event => { updateCompletion('requiredUploads', Number(event.target.value)); update('requiredUploads', Number(event.target.value)) }} /></label>}
                 {(draft.type === 'memory' || draft.type === 'mixed') && <label className="completion-number">Approved family participants<input type="number" min={0} max={20} value={draft.completionRules.minimumApprovedParticipants} onChange={event => { updateCompletion('minimumApprovedParticipants', Number(event.target.value)); update('participantRequirement', Number(event.target.value)) }} /></label>}
                 <label><input type="checkbox" checked={draft.completionRules.requireCreatorApproval} onChange={event => updateCompletion('requireCreatorApproval', event.target.checked)} />Require creator approval before the chapter is complete</label>
+                <label><input type="checkbox" checked={draft.completionRules.ratingRequired} onChange={event => updateCompletion('ratingRequired', event.target.checked)} />Require chapter rating before continuing</label>
+                {draft.completionRules.ratingRequired && <label>Rating prompt<input value={draft.completionRules.ratingPrompt} maxLength={300} onChange={event => updateCompletion('ratingPrompt', event.target.value)} /></label>}
+                {draft.experience.blocks.filter(block => block.enabled).length > 0 && <div className="completion-rule-list"><b>Required blocks</b>{draft.experience.blocks.filter(block => block.enabled).map(block => <label key={block.id}><input type="checkbox" checked={draft.completionRules.requiredBlockIds.includes(block.id) || block.required} onChange={event => {
+                  const selected = event.target.checked
+                  updateCompletion('requiredBlockIds', selected
+                    ? [...new Set([...draft.completionRules.requiredBlockIds, block.id])]
+                    : draft.completionRules.requiredBlockIds.filter(id => id !== block.id))
+                  updateExperience('blocks', draft.experience.blocks.map(item => item.id === block.id ? { ...item, required: selected, optional: !selected } : item))
+                }} />{block.title || BLOCKS.find(item => item.id === block.type)?.title}</label>)}</div>}
               </div>
               <label>Completion message<textarea value={draft.completionMessage} maxLength={2000} rows={3} onChange={event => update('completionMessage', event.target.value)} placeholder="A personal message to close the chapter." /></label>
             </section>}
@@ -640,6 +690,7 @@ function StageStudio({ initialStage, onClose, onSave, onUpload, uploadProgress }
               <div className="save-summary"><span className={`experience-type-icon ${draft.type}`}>{currentType.icon}</span><div><b>{draft.title || 'Untitled chapter'}</b><small>{currentType.title} · {draft.experience.estimatedMinutes} minute experience · {draft.experience.theme} theme</small></div></div>
               <label>Initial chapter state<select value={draft.status} disabled={draft.status === 'completed'} onChange={event => update('status', event.target.value)}><option value="draft">Save as draft</option><option value="locked">Keep locked</option><option value="active">Publish this chapter</option>{draft.status === 'completed' && <option value="completed">Completed</option>}</select></label>
               {draft.status === 'active' && !initialStage && <p className="studio-warning">Publishing may replace the currently active chapter. The server will confirm before changing its state.</p>}
+              {initialStage?._id && onGenerateChapterQR && <button type="button" className="small-button" disabled={saving || dirty} title={dirty ? 'Save your chapter changes before creating its invitation.' : 'Create a private QR that opens this chapter.'} onClick={() => { if (initialStage?._id && onGenerateChapterQR) onGenerateChapterQR(initialStage._id) }}>Generate QR for this chapter</button>}
               <div className="studio-save-actions"><button type="button" className="small-button" disabled={saving || initialStage?.status === 'completed'} onClick={() => void saveAndClose('draft')}>{saving ? 'Saving…' : 'Save as draft'}</button><button type="button" className="gold-button" disabled={saving} onClick={() => void saveAndClose(draft.status)}>{saving ? 'Saving…' : draft.status === 'active' ? 'Save & publish' : initialStage ? 'Save chapter' : 'Save chapter'}</button></div>
               {stageId && <small className="studio-copy">This chapter is already saved as draft; attached private media is preserved if you leave now.</small>}
             </section>}
@@ -659,30 +710,45 @@ function StoryMoments({ blocks, onChange }: { blocks: ExperienceBlock[]; onChang
   const available = BLOCKS.filter(block => ['secret_message', 'countdown', 'riddle', 'personal_wish', 'hidden_envelope', 'surprise_reveal'].includes(block.id))
   return <section className="story-moments"><div className="studio-panel-title"><span>INTERACTIVE STORY MOMENTS</span><p>Add a tap-to-reveal note, riddle, wish or surprise ending. These interactions are local to this story and do not alter progress by themselves.</p></div>
     <div className="story-moment-list">{blocks.map((block, index) => <BlockEditor key={block.id} block={block} index={index} count={blocks.length} onChange={next => onChange(blocks.map((item, itemIndex) => itemIndex === index ? next : item))} onMove={offset => onChange(moveItem(blocks, index, offset))} onDuplicate={() => onChange([...blocks.slice(0, index + 1), { ...block, id: crypto.randomUUID() }, ...blocks.slice(index + 1)])} onRemove={() => onChange(blocks.filter((_, itemIndex) => itemIndex !== index))} />)}</div>
-    <label className="block-add-label">Add an interactive moment<select value="" onChange={event => { const type = event.target.value as ExperienceBlockType; if (type) onChange([...blocks, { id: crypto.randomUUID(), type, title: BLOCKS.find(block => block.id === type)?.title || '', body: '', enabled: true, optional: true }]) }}><option value="">Choose a moment…</option>{available.map(block => <option value={block.id} key={block.id}>{block.title}</option>)}</select></label>
+    <label className="block-add-label">Add an interactive moment<select value="" onChange={event => { const type = event.target.value as ExperienceBlockType; if (type) onChange([...blocks, { id: crypto.randomUUID(), type, title: BLOCKS.find(block => block.id === type)?.title || '', body: '', enabled: true, optional: true, required: false, config: {} }]) }}><option value="">Choose a moment…</option>{available.map(block => <option value={block.id} key={block.id}>{block.title}</option>)}</select></label>
   </section>
 }
 
 function MixedComposer({ blocks, onChange }: { blocks: ExperienceBlock[]; onChange: (blocks: ExperienceBlock[]) => void }) {
+  const [draggedId, setDraggedId] = useState('')
   function addBlock(type: ExperienceBlockType) {
-    onChange([...blocks, { id: crypto.randomUUID(), type, title: BLOCKS.find(block => block.id === type)?.title || '', body: '', enabled: true, optional: true }])
+    onChange([...blocks, { id: crypto.randomUUID(), type, title: BLOCKS.find(block => block.id === type)?.title || '', body: '', enabled: true, optional: true, required: false, config: {} }])
+  }
+  function dropBlock(targetId: string) {
+    if (!draggedId || draggedId === targetId) return
+    const sourceIndex = blocks.findIndex(block => block.id === draggedId)
+    const targetIndex = blocks.findIndex(block => block.id === targetId)
+    if (sourceIndex < 0 || targetIndex < 0) return
+    const reordered = [...blocks]
+    const [moved] = reordered.splice(sourceIndex, 1)
+    reordered.splice(targetIndex, 0, moved)
+    onChange(reordered)
+    setDraggedId('')
   }
   return <div className="mixed-composer studio-specialized">
     <div className="studio-panel-title"><span>CHAPTER EXPERIENCE COMPOSER</span><p>Arrange multiple moments into one continuous chapter. Blocks can be reordered, edited, disabled or marked optional.</p></div>
-    <div className="mixed-block-list">{blocks.map((block, index) => <BlockEditor key={block.id} block={block} index={index} count={blocks.length} onChange={next => onChange(blocks.map((item, itemIndex) => itemIndex === index ? next : item))} onMove={offset => onChange(moveItem(blocks, index, offset))} onDuplicate={() => onChange([...blocks.slice(0, index + 1), { ...block, id: crypto.randomUUID() }, ...blocks.slice(index + 1)])} onRemove={() => onChange(blocks.filter((_, itemIndex) => itemIndex !== index))} />)}</div>
+    <div className="mixed-block-list">{blocks.map((block, index) => <BlockEditor key={block.id} block={block} index={index} count={blocks.length} onChange={next => onChange(blocks.map((item, itemIndex) => itemIndex === index ? next : item))} onMove={offset => onChange(moveItem(blocks, index, offset))} onDuplicate={() => onChange([...blocks.slice(0, index + 1), { ...block, id: crypto.randomUUID() }, ...blocks.slice(index + 1)])} onRemove={() => onChange(blocks.filter((_, itemIndex) => itemIndex !== index))} draggable onDragStart={() => setDraggedId(block.id)} onDrop={() => dropBlock(block.id)} />)}</div>
     {!blocks.length && <p className="studio-empty">Your chapter is a blank canvas. Add its first experience block below.</p>}
     <label className="block-add-label">Add a chapter block<select value="" onChange={event => { const type = event.target.value as ExperienceBlockType; if (type) addBlock(type) }}><option value="">Choose a block…</option>{BLOCKS.map(block => <option value={block.id} key={block.id}>{block.title} — {block.description}</option>)}</select></label>
   </div>
 }
 
-function BlockEditor({ block, index, count, onChange, onMove, onDuplicate, onRemove }: { block: ExperienceBlock; index: number; count: number; onChange: (block: ExperienceBlock) => void; onMove: (offset: -1 | 1) => void; onDuplicate: () => void; onRemove: () => void }) {
+function BlockEditor({ block, index, count, onChange, onMove, onDuplicate, onRemove, draggable = false, onDragStart, onDrop }: { block: ExperienceBlock; index: number; count: number; onChange: (block: ExperienceBlock) => void; onMove: (offset: -1 | 1) => void; onDuplicate: () => void; onRemove: () => void; draggable?: boolean; onDragStart?: () => void; onDrop?: () => void }) {
   const description = BLOCKS.find(item => item.id === block.type)?.description
-  return <article className={`experience-block-editor ${block.enabled ? '' : 'disabled'}`}>
+  return <article className={`experience-block-editor ${block.enabled ? '' : 'disabled'}`} draggable={draggable} onDragStart={onDragStart} onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); onDrop?.() }}>
     <header><span>{String(index + 1).padStart(2, '0')}</span><b>{BLOCKS.find(item => item.id === block.type)?.title || block.type}</b><div><button type="button" disabled={index === 0} onClick={() => onMove(-1)} aria-label="Move block up"><ArrowUp size={14} /></button><button type="button" disabled={index === count - 1} onClick={() => onMove(1)} aria-label="Move block down"><ArrowDown size={14} /></button><button type="button" onClick={onDuplicate} aria-label="Duplicate block"><Copy size={14} /></button><button type="button" onClick={onRemove} aria-label="Delete block"><Trash2 size={14} /></button></div></header>
     <small>{description}</small>
     <label>Block title<input value={block.title} maxLength={160} onChange={event => onChange({ ...block, title: event.target.value })} /></label>
     <label>Block content<textarea value={block.body} maxLength={5000} rows={3} onChange={event => onChange({ ...block, body: event.target.value })} placeholder="Write the moment or instructions for this block." /></label>
-    <div className="studio-inline-options"><label><input type="checkbox" checked={block.enabled} onChange={event => onChange({ ...block, enabled: event.target.checked })} />Enabled</label><label><input type="checkbox" checked={block.optional} onChange={event => onChange({ ...block, optional: event.target.checked })} />Optional</label></div>
+    <label>Block settings <small>JSON</small><textarea value={JSON.stringify(block.config || {}, null, 2)} rows={3} onChange={event => {
+      try { onChange({ ...block, config: JSON.parse(event.target.value) }) } catch { /* Preserve the draft until JSON is valid. */ }
+    }} placeholder="{}" /></label>
+    <div className="studio-inline-options"><label><input type="checkbox" checked={block.enabled} onChange={event => onChange({ ...block, enabled: event.target.checked })} />Enabled</label><label><input type="checkbox" checked={block.optional} onChange={event => onChange({ ...block, optional: event.target.checked })} />Optional</label><label><input type="checkbox" checked={block.required} onChange={event => onChange({ ...block, required: event.target.checked, optional: !event.target.checked })} />Required for completion</label></div>
   </article>
 }
 

@@ -49,7 +49,7 @@ test('production journey flow persists private content and approval in Atlas', {
 
   const app = require('../src/app');
   const { processNextPasswordResetJob } = require('../src/password-reset-queue');
-  const { User, Journey, Stage, StageTemplate, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
+  const { User, Journey, Stage, StageTemplate, QRInvitation, ChapterUnlockException, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
   const adminEmail = `integration-admin-${crypto.randomUUID()}@example.invalid`;
   const recipientEmail = `integration-recipient-${crypto.randomUUID()}@example.invalid`;
   let adminId;
@@ -104,6 +104,19 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.ok(response.body.journeys.some(journey => String(journey._id) === String(journeyId)));
     response = await request(app).get('/api/admin/dashboard?journeyId=invalid').set(adminHeaders);
     assert.equal(response.status, 400);
+    const draftDelivery = await request(app).get('/api/admin/delivery-status').set(adminHeaders);
+    assert.equal(draftDelivery.status, 200);
+    assert.equal(draftDelivery.body.journeys.find(journey => String(journey._id) === String(journeyId)).published, false);
+    const draftQr = await request(app).post(`/api/admin/journeys/${journeyId}/invitations`).set(adminHeaders)
+      .send({ label: 'Draft journey QR', expiresInDays: 7, maxScans: 1 });
+    assert.equal(draftQr.status, 201);
+    assert.equal(draftQr.body.level, 'journey');
+    assert.match(draftQr.body.qrDataUrl, /^data:image\/png;base64,/);
+    assert.equal(typeof draftQr.body.verificationCode, 'string');
+    const draftQrToken = draftQr.body.qrUrl.split('/').pop();
+    const blockedDraftScan = await request(app).post(`/api/invitations/${draftQrToken}/scan`).set('X-Forwarded-For', '198.51.100.10');
+    assert.equal(blockedDraftScan.status, 403);
+    assert.equal(blockedDraftScan.body.error, 'JOURNEY_NOT_PUBLISHED');
 
     response = await request(app).post('/api/admin/stages').set(adminHeaders)
       .send({ title: 'Missing journey ID' });
@@ -120,6 +133,7 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.match(response.body.message, /Activate the journey/);
     response = await request(app).patch(`/api/admin/journey/${journeyId}/status`).set(adminHeaders).send({ status: 'active' });
     assert.equal(response.status, 200);
+    assert.equal(response.body.publicationStatus, 'published');
     response = await request(app).post('/api/admin/qr').set(adminHeaders)
       .send({ journeyId, verificationCode: 'test-private-code-456' });
     assert.equal(response.status, 409);
@@ -292,7 +306,7 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.ok(qrPngBytes.length > 100);
 
     const invitationToken = qr.body.recipientUrl.split('/').pop();
-    const readOnlyInvitationPreview = await request(app).get(`/api/invitations/${invitationToken}/preview`);
+    const readOnlyInvitationPreview = await request(app).get(`/api/invitations/${invitationToken}/preview`).set('X-Forwarded-For', '198.51.100.11');
     assert.equal(readOnlyInvitationPreview.status, 200);
     assert.equal(readOnlyInvitationPreview.body.readOnlyPreview, true);
     assert.equal(readOnlyInvitationPreview.body.journeyTitle, 'Automated Integration Journey');
@@ -300,7 +314,7 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.equal(previewedInvitation.scans.length, 0);
     assert.equal(await JourneySession.countDocuments({ qrInvitation: qr.body.invitationId }), 0);
     const scanResponses = await Promise.all(Array.from({ length: 2 }, () =>
-      request(app).post(`/api/invitations/${invitationToken}/scan`)
+      request(app).post(`/api/invitations/${invitationToken}/scan`).set('X-Forwarded-For', '198.51.100.11')
     ));
     for (const scanResponse of scanResponses) {
       assert.equal(scanResponse.status, 200);
@@ -310,7 +324,7 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.equal(invitationRecord.label, 'TEST QR invitation');
     assert.equal(invitationRecord.scans.length, 1);
     assert.equal(await JourneySession.countDocuments({ qrInvitation: invitationRecord._id, verifiedAt: { $exists: false } }), 1);
-    const verified = await request(app).post(`/api/invitations/${invitationToken}/verify`)
+    const verified = await request(app).post(`/api/invitations/${invitationToken}/verify`).set('X-Forwarded-For', '198.51.100.11')
       .send({ email: recipientEmail, invitationCode: 'test-private-code-456', password: 'TestRecipientPassword123!' });
     assert.equal(verified.status, 200);
     assert.equal(verified.body.token, undefined);
@@ -322,6 +336,71 @@ test('production journey flow persists private content and approval in Atlas', {
     const journeyWithoutGiftHunt = await request(app).get('/api/recipient/journey').set(recipientHeaders);
     assert.equal(journeyWithoutGiftHunt.status, 200);
     assert.equal(journeyWithoutGiftHunt.body.journey.giftHuntStatus, null);
+    const listedInvitations = await request(app).get(`/api/admin/invitations?journeyId=${journeyId}`).set(adminHeaders);
+    assert.equal(listedInvitations.status, 200);
+    const listedDraftQr = listedInvitations.body.invitations.find(invitation => String(invitation._id) === String(draftQr.body.invitationId));
+    assert.equal(listedDraftQr.status, 'active');
+    assert.match(listedDraftQr.qrDataUrl, /^data:image\/png;base64,/);
+    assert.equal(listedDraftQr.tokenHash, undefined);
+    assert.equal(listedDraftQr.tokenCiphertext, undefined);
+
+    const chapterQr = await request(app)
+      .post(`/api/admin/journeys/${journeyId}/chapters/${nextStage.body._id}/invitations`)
+      .set(adminHeaders)
+      .send({ label: 'Special chapter surprise', expiresInDays: 7, maxScans: 1, bypassSequentialUnlock: true });
+    assert.equal(chapterQr.status, 201);
+    assert.equal(chapterQr.body.level, 'chapter');
+    assert.equal(String(chapterQr.body.chapterId), String(nextStage.body._id));
+    assert.equal(chapterQr.body.bypassSequentialUnlock, true);
+    const chapterToken = chapterQr.body.qrUrl.split('/').pop();
+    const chapterScan = await request(app).post(`/api/invitations/${chapterToken}/scan`)
+      .set('X-Forwarded-For', '198.51.100.12')
+      .set('User-Agent', 'Mozilla/5.0 Chrome/123.0');
+    assert.equal(chapterScan.status, 200);
+    assert.equal(chapterScan.body.level, 'chapter');
+    const scanLimitExceeded = await request(app).post(`/api/invitations/${chapterToken}/scan`)
+      .set('X-Forwarded-For', '198.51.100.12')
+      .set('User-Agent', 'Mozilla/5.0 iPhone Mobile Safari/17.0');
+    assert.equal(scanLimitExceeded.status, 409);
+    assert.equal(scanLimitExceeded.body.error, 'INVITATION_SCAN_LIMIT');
+    const chapterVerified = await request(app).post(`/api/invitations/${chapterToken}/verify`).set('X-Forwarded-For', '198.51.100.12')
+      .send({ email: recipientEmail, invitationCode: chapterQr.body.verificationCode });
+    assert.equal(chapterVerified.status, 200);
+    assert.equal(chapterVerified.body.redirectTo, `/recipient/journey/${journeyId}/chapter/${nextStage.body._id}`);
+    const chapterRecipientHeaders = { Cookie: chapterVerified.headers['set-cookie'], Origin: origin };
+    const exceptionChapter = await request(app)
+      .get(`/api/recipient/journeys/${journeyId}/chapters/${nextStage.body._id}`)
+      .set(chapterRecipientHeaders);
+    assert.equal(exceptionChapter.status, 200);
+    const stillLockedFollowingChapter = await request(app)
+      .get(`/api/recipient/journeys/${journeyId}/chapters/${duplicatedStage.body._id}`)
+      .set(chapterRecipientHeaders);
+    assert.equal(stillLockedFollowingChapter.status, 403);
+    assert.equal(stillLockedFollowingChapter.body.error, 'CHAPTER_LOCKED');
+    const unlockAudit = await request(app).get(`/api/admin/audit/chapter-unlocks?journeyId=${journeyId}`).set(adminHeaders);
+    assert.equal(unlockAudit.status, 200);
+    assert.equal(unlockAudit.body.unlocks.length, 1);
+    assert.equal(String(unlockAudit.body.unlocks[0].chapterId._id), String(nextStage.body._id));
+    assert.equal(unlockAudit.body.unlocks[0].reason, 'special_qr');
+
+    const cancelableQr = await request(app).post(`/api/admin/journeys/${journeyId}/invitations`).set(adminHeaders)
+      .send({ label: 'Cancel test', maxScans: 'unlimited' });
+    assert.equal(cancelableQr.status, 201);
+    const cancellation = await request(app).patch(`/api/admin/invitations/${cancelableQr.body.invitationId}/cancel`).set(adminHeaders);
+    assert.equal(cancellation.status, 200);
+    assert.equal(cancellation.body.status, 'cancelled');
+    const canceledScan = await request(app).post(`/api/invitations/${cancelableQr.body.qrUrl.split('/').pop()}/scan`)
+      .set('X-Forwarded-For', '198.51.100.13');
+    assert.equal(canceledScan.status, 410);
+    assert.equal(canceledScan.body.error, 'INVITATION_CANCELLED');
+    const cancelledList = await request(app).get(`/api/admin/invitations?journeyId=${journeyId}&status=cancelled`).set(adminHeaders);
+    assert.ok(cancelledList.body.invitations.some(invitation => String(invitation._id) === String(cancelableQr.body.invitationId)));
+    const delivery = await request(app).get('/api/admin/delivery-status').set(adminHeaders);
+    const deliveredJourney = delivery.body.journeys.find(journey => String(journey._id) === String(journeyId));
+    assert.equal(deliveredJourney.published, true);
+    assert.equal(deliveredJourney.verifiedRecipientCount, 1);
+    assert.equal(deliveredJourney.hasQr, true);
+
     const resetToken = crypto.randomBytes(32).toString('hex');
     await User.updateOne({ _id: recipientId }, { $set: {
       passwordResetTokenHash: crypto.createHash('sha256').update(resetToken).digest('hex'),
@@ -540,7 +619,8 @@ test('production journey flow persists private content and approval in Atlas', {
     response = await request(app).post('/api/recipient/welcome-progress').set(recipientHeaders).send({ currentTime: 0, duration: 10 });
     assert.equal(response.status, 200);
     assert.equal(response.body.completed, false);
-    await JourneySession.updateOne({ recipient: recipientId, journey: journeyId }, {
+    const welcomeSession = await JourneySession.findOne({ recipient: recipientId, journey: journeyId, verifiedAt: { $exists: true } }).sort({ verifiedAt: -1 });
+    await JourneySession.updateOne({ _id: welcomeSession._id }, {
       $set: { welcomeVideoLastUpdateAt: new Date(Date.now() - 10000), welcomeVideoProgressSeconds: 0, welcomeVideoWatchedSeconds: 0 }
     });
     response = await request(app).post('/api/recipient/welcome-progress').set(recipientHeaders).send({ currentTime: 9.5, duration: 10 });
@@ -1208,7 +1288,7 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.equal((await Stage.findById(afterAutomaticStage._id)).status, 'active');
     assert.equal((await MediaAsset.findById(automaticMedia._id)).approvalStatus, 'approved');
 
-    const replay = await request(app).post(`/api/invitations/${invitationToken}/scan`);
+    const replay = await request(app).post(`/api/invitations/${invitationToken}/scan`).set('X-Forwarded-For', '198.51.100.14');
     assert.equal(replay.status, 409);
     console.log('Atlas integration: journey, privacy-safe gift hunt, hidden clues, manual unlock, proof, review/resubmission, final reveal and cleanup passed.');
   } finally {
@@ -1217,6 +1297,7 @@ test('production journey flow persists private content and approval in Atlas', {
         StageTemplate.deleteMany({ _id: { $in: stageTemplateIds } }),
         GiftDiscovery.deleteMany({ journey: journeyId }),
         GiftHunt.deleteMany({ journey: journeyId }),
+        ChapterUnlockException.deleteMany({ journeyId: journeyId }),
         HelpConversation.deleteMany({ journey: journeyId }),
         JourneySession.deleteMany({ journey: journeyId }),
         LetterProgress.deleteMany({ journey: journeyId }),

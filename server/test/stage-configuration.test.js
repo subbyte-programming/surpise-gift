@@ -30,10 +30,17 @@ test('legacy stage data remains valid alongside persisted builder configuration'
       transition: 'dissolve',
       openingText: 'A little surprise',
       estimatedMinutes: 5,
-      blocks: [{ id: 'welcome', type: 'secret_message', enabled: true }]
+      blocks: [{
+        id: 'welcome',
+        type: 'cinematic_intro',
+        enabled: true,
+        required: true,
+        config: { durationSeconds: 8, motion: 'particles' },
+        ratingSettings: { stars: true }
+      }]
     },
     memory: { minimumPhotos: 2, categories: [{ name: 'Family', description: 'Together' }] },
-    completionRules: { requireLetterRead: true, requiredUploads: 2 },
+    completionRules: { requireLetterRead: true, requiredUploads: 2, requiredBlockIds: ['welcome'], ratingRequired: true, ratingPrompt: 'What was your favorite part?' },
     letter: {
       greeting: 'Dear you',
       highlights: ['A favorite day'],
@@ -63,7 +70,10 @@ test('legacy stage data remains valid alongside persisted builder configuration'
   });
   await configured.validate();
   const savedForm = configured.toObject();
-  assert.equal(savedForm.experience.blocks[0].type, 'secret_message');
+  assert.equal(savedForm.experience.blocks[0].type, 'cinematic_intro');
+  assert.equal(savedForm.experience.blocks[0].required, true);
+  assert.equal(savedForm.completionRules.requiredBlockIds[0], 'welcome');
+  assert.equal(savedForm.completionRules.ratingRequired, true);
   assert.equal(savedForm.memory.categories[0].name, 'Family');
   assert.equal(savedForm.completionRules.requiredUploads, 2);
   assert.equal(savedForm.letter.quotations[0].attribution, 'Someone');
@@ -99,6 +109,7 @@ test('chapter builder configuration persists its quiz settings and strips editor
         type: 'multiple_choice',
         options: ['A', 'B'],
         answer: 'A',
+        difficulty: 'gentle',
         correctMessage: 'You remembered.',
         incorrectMessage: 'Try another memory.'
       }],
@@ -135,8 +146,32 @@ test('chapter builder configuration persists its quiz settings and strips editor
   assert.notEqual(stage.quiz.questions[0].id, 'editor-generated-id');
   assert.equal(stage.quiz.questions[0].correctMessage, 'You remembered.');
   assert.equal(stage.quiz.questions[0].incorrectMessage, 'Try another memory.');
+  assert.equal(stage.quiz.questions[0].difficulty, 'easy');
   assert.equal(stage.letter.imageMediaId, undefined);
   assert.equal(stage.letter.imageUrl, undefined);
+});
+
+test('chapter block IDs are stable and duplicate IDs are rejected', async () => {
+  const duplicateConfig = {
+    experience: {
+      theme: 'rose',
+      blocks: [
+        { id: 'same-block', type: 'welcome_screen', enabled: true, required: true },
+        { id: 'same-block', type: 'completion_screen', enabled: true, required: false }
+      ]
+    },
+    completionRules: {
+      requiredBlockIds: ['same-block'],
+      ratingRequired: true,
+      ratingPrompt: 'Favorite moment'
+    }
+  };
+  assert.equal(await app.locals.validateStageConfig(duplicateConfig), 'Experience blocks must use unique IDs');
+  const validConfig = { ...duplicateConfig, experience: { ...duplicateConfig.experience, blocks: [
+    { id: 'welcome-block', type: 'welcome_screen', enabled: true, required: true },
+    { id: 'finish-block', type: 'completion_screen', enabled: true, required: false }
+  ] } };
+  assert.equal(await app.locals.validateStageConfig(validConfig), null);
 });
 
 test('invalid stage types, experience values, and malformed question IDs fail validation', async () => {

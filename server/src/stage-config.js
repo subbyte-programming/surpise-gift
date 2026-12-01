@@ -19,6 +19,9 @@ function normalizeQuizConfig(quiz) {
   normalized.questions = quiz.questions.map(question => {
     if (!isRecord(question)) return question;
     const { id, ...persistedQuestion } = question;
+    if (persistedQuestion.difficulty === 'gentle') persistedQuestion.difficulty = 'easy';
+    if (persistedQuestion.difficulty === 'playful') persistedQuestion.difficulty = 'medium';
+    if (persistedQuestion.difficulty === 'mysterious') persistedQuestion.difficulty = 'hard';
     return persistedQuestion;
   });
 

@@ -42,12 +42,18 @@ Video metadata is requested from Cloudinary during server confirmation and inclu
 
 Sessions use an HttpOnly JWT cookie. For cookie-authenticated changes, the API also checks the request origin against `CLIENT_ORIGIN`.
 
+## QR invitations
+
+The admin QR workspace creates journey- or chapter-specific invitations, shows their delivery status, and records recipient-specific chapter unlock exceptions. New invitation tokens are encrypted for admin re-preview and sharing. Configure `INVITATION_TOKEN_ENCRYPTION_KEY` as a stable random value of at least 32 characters in the server/Vercel environment; this independent key keeps future QR recovery separate from session signing. Existing v1 records remain decryptable using the `JWT_SECRET` that encrypted them, so keep that value stable until those invitations are replaced. Legacy invitations created before encrypted token storage remain valid but cannot be reconstructed, so generate a replacement if their image or link is needed.
+
+An idempotent compatibility migration is available at `server/src/migrations/2026-12-revoke-to-cancel.js`. Run it from the `server` directory with `node src/migrations/2026-12-revoke-to-cancel.js` after confirming `MONGODB_URI` targets the intended database. It preserves invitation records while normalizing legacy cancellation status and ensuring the new indexes exist.
+
 ## Vercel
 
 1. Import the repository and set the Vercel Root Directory to the repository root (not `client/`).
 2. The root `vercel.json` builds `client/dist`, routes `/api/*` to the root `api/index.js` Express function, and only then applies the frontend SPA fallback. The build installs `server` dependencies before building the client.
 3. Keep `VITE_API_URL` unset for this same-origin setup; the client calls `/api`. Set it only when deliberately using a separately hosted backend.
-4. Add private Vercel environment variables: `MONGODB_URI`, `JWT_SECRET` (at least 32 characters in production), `ADMIN_SETUP_TOKEN`, and `CLIENT_ORIGIN` (the exact HTTPS frontend origin). Configure `CRON_SECRET` for the scheduled mail worker. Add SMTP and Cloudinary variables when those features are enabled.
+4. Add private Vercel environment variables: `MONGODB_URI`, `JWT_SECRET` (at least 32 characters in production), `INVITATION_TOKEN_ENCRYPTION_KEY` (at least 32 random characters), `ADMIN_SETUP_TOKEN`, and `CLIENT_ORIGIN` (the exact HTTPS frontend origin). Configure `CRON_SECRET` for the scheduled mail worker. Add SMTP and Cloudinary variables when those features are enabled.
 5. Ensure the project has the required MongoDB, SMTP, and Cloudinary network access.
 6. After owner authorization only, deploy; Vercel Cron schedules run on production deployments.
 7. Verify `/api/health`, `/api/auth/me` (401 JSON when signed out), login/session/logout, and the protected scheduled worker with a controlled authorized invocation. Never expose credentials or bearer secrets in logs or chat.

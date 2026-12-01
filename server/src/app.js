@@ -14,10 +14,41 @@ const auth = require('./middleware/auth');
 const { getJwtSecret } = require('./middleware/auth');
 const { connectDatabase } = require('./config/db');
 const { normalizeQuizConfig, normalizeStageConfig } = require('./stage-config');
-const { User, Journey, Stage, StageTemplate, QRInvitation, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery } = require('./models');
+const { evaluateChapterCompletion, getChapterBlocks, getRequiredBlockIds, isPublishedJourney } = require('./chapter-unlock');
+const { getExceptionExpiry, isExceptionValid } = require('./chapter-unlock-exception');
+const { encryptInvitationToken, decryptInvitationToken } = require('./invitation-token');
+const { validateRating, formatRating } = require('./chapter-rating');
+const { averageRating, buildCelebration } = require('./celebration');
+const { User, Journey, Stage, StageTemplate, QRInvitation, ChapterUnlockException, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, JourneyProgress, ChapterProgress } = require('./models');
 
 const app = express();
 app.set('trust proxy', 1);
+const defaultLocalOrigins = new Set([
+  'http://localhost:5173',
+  'http://localhost:5174',
+  'http://localhost:5175',
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:5174',
+  'http://127.0.0.1:5175'
+]);
+const configuredClientOrigins = (process.env.CLIENT_ORIGIN || '')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean);
+const productionClientOrigins = new Set([
+  'https://surpise-gift-02.vercel.app',
+  'https://surpise-gift-eosin.vercel.app',
+  ...configuredClientOrigins
+]);
+
+function isAllowedClientOrigin(origin) {
+  if (!origin) return true;
+  if (defaultLocalOrigins.has(origin) && process.env.NODE_ENV !== 'production') return true;
+  if (productionClientOrigins.has(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)
+    && (origin.includes('surpise-gift') || configuredClientOrigins.length > 0)) return true;
+  return false;
+}
 const notificationDestinations = {
   '/admin': new Set(['overview', 'journeys', 'letters-quizzes', 'qr', 'recipients', 'participants', 'media-gallery', 'submissions', 'final-film', 'gift-map', 'settings', 'help-requests']),
   '/recipient': new Set(['journey-progress', 'gift-hunt', 'help-request'])
@@ -58,7 +89,13 @@ app.use(helmet({
     }
   }
 }));
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173', credentials: true }));
+app.use(cors({
+  origin(origin, callback) {
+    if (isAllowedClientOrigin(origin)) return callback(null, true);
+    return callback(new Error('Request origin is not allowed'));
+  },
+  credentials: true
+}));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api', (_req, res, next) => {
   res.set('Cache-Control', 'private, no-store');
@@ -76,15 +113,19 @@ app.use((req, res, next) => {
   const hasCookie = (req.headers.cookie || '').split(';').some(value => value.trim().startsWith('sj_session='));
   if (!hasCookie || req.headers.authorization?.startsWith('Bearer ')) return next();
   const origin = req.get('origin');
-  const allowedOrigins = [process.env.CLIENT_ORIGIN || 'http://localhost:5173'];
   const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0].trim();
-  if (forwardedProto) allowedOrigins.push(`${forwardedProto}://${req.get('host')}`);
-  if (!origin || !allowedOrigins.includes(origin)) return res.status(403).json({ message: 'Request origin is not allowed' });
+  if (forwardedProto && origin === `${forwardedProto}://${req.get('host')}`) return next();
+  if (!isAllowedClientOrigin(origin)) return res.status(403).json({ message: 'Request origin is not allowed' });
   next();
 });
 const { ipKeyGenerator } = rateLimit;
 const clientIpKeyGenerator = request => ipKeyGenerator(request.ip || request.socket?.remoteAddress || 'unknown');
-app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, keyGenerator: clientIpKeyGenerator }));
+app.use('/api/auth', rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  keyGenerator: clientIpKeyGenerator,
+  skip: req => req.path === '/me'
+}));
 const loginRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false, keyGenerator: clientIpKeyGenerator });
 const passwordResetRateLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false, keyGenerator: clientIpKeyGenerator });
 const helpMessageRateLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false, keyGenerator: clientIpKeyGenerator });
@@ -118,11 +159,24 @@ async function getRecipientJourneySession(userId) {
   return JourneySession.findOne({ recipient: userId, verifiedAt: { $exists: true } }).sort({ verifiedAt: -1 });
 }
 
+function isJourneyPublished(journey) {
+  return isPublishedJourney(journey);
+}
+
 async function getRecipientStage(userId, stageId, requireActive = false, { populateMedia = false } = {}) {
-  const session = await getRecipientJourneySession(userId);
+  if (!validObjectId(stageId)) return { error: 'Stage is invalid' };
+  const stageOwner = await Stage.findOne({ _id: stageId }).select
+    ? await Stage.findOne({ _id: stageId }).select('journey').lean()
+    : await Stage.findOne({ _id: stageId });
+  if (!stageOwner) return { error: 'Stage is not available in this journey' };
+  const session = await JourneySession.findOne({
+    recipient: userId,
+    journey: stageOwner.journey,
+    verifiedAt: { $exists: true }
+  }).sort({ verifiedAt: -1 });
   if (!session) return { error: 'Verified journey access is required' };
-  const journey = await Journey.findById(session.journey).select('status');
-  if (!journey || journey.status !== 'active') return { error: 'Journey is not currently active' };
+  const journey = await Journey.findById(session.journey).select('status publicationStatus');
+  if (!journey || !isJourneyPublished(journey)) return { error: 'Journey is not currently active' };
   const query = { _id: stageId, journey: session.journey };
   if (requireActive) query.status = 'active';
   let stageQuery = Stage.findOne(query);
@@ -136,6 +190,79 @@ async function getRecipientStage(userId, stageId, requireActive = false, { popul
   const stage = await stageQuery;
   if (!stage) return { error: 'Stage is not available in this journey' };
   return { session, stage };
+}
+
+async function requireChapterUnlocked(userId, journeyId, chapterId) {
+  if (!validObjectId(journeyId) || !validObjectId(chapterId)) {
+    return { status: 400, body: { error: 'INVALID_ID', message: 'Journey ID and chapter ID are required' } };
+  }
+  const journey = await Journey.findById(journeyId);
+  if (!journey || !isPublishedJourney(journey)) {
+    return { status: 403, body: { error: 'JOURNEY_UNAVAILABLE', message: 'This journey is not published or available.' } };
+  }
+  if (Array.isArray(journey.recipientAssignments) && journey.recipientAssignments.length > 0
+    && !journey.recipientAssignments.some(id => String(id) === String(userId))) {
+    return { status: 403, body: { error: 'JOURNEY_NOT_ASSIGNED', message: 'This journey is not assigned to your account.' } };
+  }
+  const session = await JourneySession.findOne({
+    recipient: userId,
+    journey: journeyId,
+    verifiedAt: { $exists: true }
+  }).sort({ verifiedAt: -1 });
+  if (!session) {
+    return { status: 403, body: { error: 'JOURNEY_NOT_ASSIGNED', message: 'This journey is not assigned to your account.' } };
+  }
+  const chapter = await Stage.findOne({ _id: chapterId, journey: journeyId });
+  if (!chapter) {
+    return { status: 404, body: { error: 'CHAPTER_NOT_FOUND', message: 'This chapter could not be found in the journey.' } };
+  }
+  if (chapter.status === 'draft') {
+    return { status: 403, body: { error: 'CHAPTER_LOCKED', message: 'This chapter is not available yet.', previousChapterId: null } };
+  }
+  const chapters = await Stage.find({ journey: journeyId, status: { $ne: 'draft' } }).sort({ number: 1 }).select('_id number title status experience completionRules');
+  const index = chapters.findIndex(item => String(item._id) === String(chapterId));
+  if (index < 0) {
+    return { status: 403, body: { error: 'CHAPTER_LOCKED', message: 'This chapter is not available yet.', previousChapterId: null } };
+  }
+  if (index === 0) return { session, chapter };
+
+  const previous = chapters[index - 1];
+  const previousProgress = await ChapterProgress.findOne({
+    journey: journeyId,
+    chapter: previous._id,
+    recipient: userId
+  });
+  const previousEvaluation = evaluateChapterCompletion(previous, previousProgress);
+  if (previousProgress?.status !== 'completed'
+    || !previousEvaluation.complete
+    || !(await JourneyProgress.findOne({
+      journey: journeyId,
+      recipient: userId,
+      completedChapterIds: previous._id
+    }))) {
+    const exception = await ChapterUnlockException.findOne({
+      recipientId: userId,
+      journeyId,
+      chapterId,
+      expiresAt: { $gt: new Date() }
+    }).sort({ unlockedAt: -1 });
+    if (isExceptionValid(exception)) {
+      if (!exception.usedAt) {
+        exception.usedAt = new Date();
+        await exception.save();
+      }
+      return { session, chapter, exception };
+    }
+    return {
+      status: 403,
+      body: {
+        error: 'CHAPTER_LOCKED',
+        message: `Complete Chapter ${String(previous.number).padStart(2, '0')} first to unlock this chapter ❤️`,
+        previousChapterId: String(previous._id)
+      }
+    };
+  }
+  return { session, chapter };
 }
 
 async function getAdminDashboardStats(adminId) {
@@ -292,14 +419,37 @@ function validObjectId(value) {
   return typeof value === 'string' && /^[a-f\d]{24}$/i.test(value);
 }
 
+function getInvitationStatus(invitation, now = new Date()) {
+  if (invitation?.revokedAt || ['cancelled', 'revoked'].includes(invitation?.status)) return 'cancelled';
+  if (invitation?.usedAt || invitation?.status === 'used') return 'used';
+  if (invitation?.expiresAt && new Date(invitation.expiresAt) <= now) return 'expired';
+  if (invitation?.status === 'expired') return 'expired';
+  return 'active';
+}
+
+function getInvitationPublicRecord(invitation, token, qrDataUrl) {
+  const record = invitation.toObject ? invitation.toObject() : { ...invitation };
+  delete record.tokenHash;
+  delete record.tokenCiphertext;
+  delete record.verificationCodeHash;
+  return {
+    ...record,
+    status: getInvitationStatus(invitation),
+    scanCount: invitation.scans?.length || 0,
+    qrUrl: token ? `${process.env.CLIENT_ORIGIN || 'http://localhost:5173'}/invite/${token}` : null,
+    qrDataUrl: qrDataUrl || null,
+    canRegenerateQr: Boolean(token)
+  };
+}
+
 const stageConfigFields = ['experience', 'letter', 'quiz', 'memory', 'completionRules'];
 const stageTypes = ['story', 'quiz', 'memory', 'mixed'];
 const configFieldNames = {
   experience: ['theme', 'accentColor', 'typography', 'transition', 'openingText', 'estimatedMinutes', 'blocks'],
-  blocks: ['id', 'type', 'title', 'body', 'enabled', 'optional'],
+  blocks: ['id', 'type', 'title', 'body', 'enabled', 'optional', 'required', 'config', 'ratingSettings'],
   memory: ['recipientInstructions', 'participantInstructions', 'categories', 'minimumPhotos', 'minimumVideos', 'maximumParticipants', 'captionsRequired', 'descriptionsRequired', 'approvalRequired', 'deadline'],
   categories: ['name', 'description'],
-  completionRules: ['requireLetterRead', 'requireQuizPassed', 'requiredUploads', 'minimumApprovedParticipants', 'requireCreatorApproval'],
+  completionRules: ['requireLetterRead', 'requireQuizPassed', 'requiredUploads', 'minimumApprovedParticipants', 'requireCreatorApproval', 'requireApproval', 'requiredBlockIds', 'ratingRequired', 'ratingPrompt', 'ratingSettings'],
   letter: ['heading', 'paragraphs', 'image', 'imageMedia', 'greeting', 'highlights', 'quotations', 'signature', 'closing', 'handwritten', 'envelope', 'minimumReadingSeconds', 'requiredReadingSeconds'],
   quotations: ['text', 'attribution'],
   quiz: ['questions', 'passingMarks', 'maxAttempts', 'settings'],
@@ -339,6 +489,10 @@ function configHasOnlyAllowedFields(config) {
 async function validateStageConfig(config) {
   if (!isRecord(config)) return 'Configuration must be an object';
   if (!configHasOnlyAllowedFields(config)) return 'Configuration contains unsupported fields';
+  if (config.experience?.blocks && Array.isArray(config.experience.blocks)) {
+    const ids = config.experience.blocks.map(block => block?.id).filter(Boolean);
+    if (new Set(ids).size !== ids.length) return 'Experience blocks must use unique IDs';
+  }
   const stage = new Stage({
     journey: new mongoose.Types.ObjectId(),
     number: 1,
@@ -348,8 +502,9 @@ async function validateStageConfig(config) {
   try {
     await stage.validate();
     return null;
-  } catch {
-    return 'Stage configuration is invalid';
+  } catch (error) {
+    const detail = error?.message?.replace(/\s+/g, ' ').trim();
+    return detail ? `Stage configuration is invalid: ${detail}` : 'Stage configuration is invalid';
   }
 }
 
@@ -957,6 +1112,10 @@ app.get('/api/admin/dashboard', auth('admin'), async (_req, res) => {
     journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
     delete journeyData.settings.welcomeMedia;
   }
+  if (journeyData.coverMedia) {
+    journeyData.coverImageUrl = getDeliveryUrl(journeyData.coverMedia);
+    delete journeyData.coverMedia;
+  }
   res.json({ journey: journeyData, journeys, stages, stats, configuration });
 });
 
@@ -1024,17 +1183,23 @@ app.get('/api/invitations/:token/preview', async (req, res) => {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return res.status(400).json({ message: 'Invalid invitation' });
   if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Invitation preview requires MongoDB' });
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-  const invitation = await QRInvitation.findOne({
-    tokenHash,
-    revokedAt: { $exists: false },
-    $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }]
-  }).populate('journey', 'title recipientName status');
+  const invitation = await QRInvitation.findOne({ tokenHash }).populate('journey', 'title recipientName status publicationStatus');
   if (!invitation) return res.status(404).json({ message: 'Invitation is invalid, expired or revoked' });
-  if (invitation.usedAt) return res.status(409).json({ message: 'This invitation has already been claimed' });
-  if (invitation.journey.status !== 'active') return res.status(403).json({ message: 'This journey is not active yet' });
+  const invitationStatus = getInvitationStatus(invitation);
+  if (invitationStatus === 'cancelled') return res.status(410).json({ error: 'INVITATION_CANCELLED', message: 'This QR was cancelled by admin.' });
+  if (invitationStatus === 'expired') return res.status(410).json({ error: 'INVITATION_EXPIRED', message: 'This QR invitation has expired.' });
+  if (invitationStatus === 'used') return res.status(409).json({ message: 'This invitation has already been claimed' });
+  if (!isPublishedJourney(invitation.journey)) return res.status(403).json({ error: 'JOURNEY_NOT_PUBLISHED', message: 'This journey is not published yet.' });
+  const chapter = invitation.chapterId
+    ? await Stage.findOne({ _id: invitation.chapterId, journey: invitation.journey._id }).select('title number')
+    : null;
+  if (invitation.level === 'chapter' && !chapter) return res.status(410).json({ message: 'This chapter invitation is no longer available.' });
   res.json({
     journeyTitle: invitation.journey.title,
     recipientName: invitation.journey.recipientName,
+    level: invitation.level || 'journey',
+    chapterId: chapter?._id || null,
+    chapterTitle: chapter?.title || null,
     requiresVerification: true,
     readOnlyPreview: true
   });
@@ -1666,22 +1831,52 @@ app.get('/api/admin/stages/:stageId', auth('admin'), async (req, res) => {
 
 app.post('/api/admin/journey', auth('admin'), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Configure MONGODB_URI before creating a production journey' });
-  const { title, recipientName, recipientEmail } = req.body || {};
+  const { title, recipientName, recipientEmail, subtitle, description, coverImage, theme, recipientAssignments } = req.body || {};
   if (!title?.trim() || !recipientName?.trim()) return res.status(400).json({ message: 'Journey title and recipient name are required' });
-  const journey = await Journey.create({ title: title.trim(), recipientName: recipientName.trim(), recipientEmail: recipientEmail?.toLowerCase(), admin: req.user.id, status: 'draft' });
+  const assignments = Array.isArray(recipientAssignments) ? recipientAssignments.filter(validObjectId) : [];
+  const journey = await Journey.create({
+    title: title.trim(),
+    recipientName: recipientName.trim(),
+    recipientEmail: recipientEmail?.toLowerCase(),
+    subtitle,
+    description,
+    coverImage,
+    theme: isRecord(theme) ? theme : {},
+    recipientAssignments: assignments,
+    admin: req.user.id,
+    status: 'draft',
+    publicationStatus: 'draft'
+  });
   res.status(201).json(journey);
 });
 
 app.patch('/api/admin/journey/:journeyId/status', auth('admin'), async (req, res) => {
   const { status } = req.body || {};
-  if (!['active', 'paused', 'completed'].includes(status)) return res.status(400).json({ message: 'Journey status is invalid' });
-  const journey = await Journey.findOneAndUpdate({ _id: req.params.journeyId, admin: req.user.id }, { $set: { status } }, { returnDocument: 'after' });
+  if (!['draft', 'active', 'paused', 'completed', 'published', 'unpublished', 'archived'].includes(status)) return res.status(400).json({ message: 'Journey status is invalid' });
+  const update = { status };
+  if (status === 'published') {
+    update.status = 'active';
+    update.publicationStatus = 'published';
+    update.publishedAt = new Date();
+  } else if (status === 'active') {
+    update.publicationStatus = 'published';
+    update.publishedAt = new Date();
+  } else if (status === 'draft') {
+    update.publicationStatus = 'draft';
+  } else if (status === 'unpublished') {
+    update.status = 'paused';
+    update.publicationStatus = 'unpublished';
+  } else if (status === 'archived') {
+    update.status = 'archived';
+    update.publicationStatus = 'archived';
+  }
+  const journey = await Journey.findOneAndUpdate({ _id: req.params.journeyId, admin: req.user.id }, { $set: update }, { returnDocument: 'after' });
   if (!journey) return res.status(404).json({ message: 'Journey not found' });
   res.json(journey);
 });
 
 app.patch('/api/admin/journey/:journeyId', auth('admin'), async (req, res) => {
-  const { title, recipientName, recipientEmail, minimumParticipants, welcomeVideo } = req.body || {};
+  const { title, recipientName, recipientEmail, minimumParticipants, welcomeVideo, subtitle, description, coverImage, theme, recipientAssignments, estimatedMinutes } = req.body || {};
   const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id });
   if (!journey) return res.status(404).json({ message: 'Journey not found' });
   if (title !== undefined) {
@@ -1695,6 +1890,12 @@ app.patch('/api/admin/journey/:journeyId', auth('admin'), async (req, res) => {
   if (recipientEmail !== undefined) {
     journey.recipientEmail = recipientEmail ? recipientEmail.toLowerCase() : undefined;
   }
+  if (subtitle !== undefined) journey.subtitle = subtitle;
+  if (description !== undefined) journey.description = description;
+  if (coverImage !== undefined) journey.coverImage = coverImage;
+  if (isRecord(theme)) journey.theme = theme;
+  if (Array.isArray(recipientAssignments)) journey.recipientAssignments = recipientAssignments.filter(validObjectId);
+  if (estimatedMinutes !== undefined) journey.settings.estimatedMinutes = Math.max(0, Number(estimatedMinutes) || 0);
   if (minimumParticipants !== undefined) journey.settings.minimumParticipants = Math.max(1, Number(minimumParticipants) || 4);
   if (welcomeVideo !== undefined) journey.settings.welcomeVideo = welcomeVideo;
   await journey.save();
@@ -1940,49 +2141,260 @@ app.post('/api/admin/media/confirm', auth('admin'), async (req, res) => {
   res.status(201).json(mediaForResponse(asset));
 });
 
-app.post('/api/admin/qr', auth('admin'), async (req, res) => {
-  const token = crypto.randomBytes(32).toString('base64url');
-  const { journeyId, expiresAt, verificationCode, label } = req.body || {};
-  if (typeof verificationCode !== 'string' || verificationCode.length < 10) return res.status(400).json({ message: 'A private verification code of at least 10 characters is required' });
-  if (label !== undefined && (typeof label !== 'string' || label.trim().length > 100)) return res.status(400).json({ message: 'Invitation label must be 100 characters or fewer' });
+async function createQrInvitation(req, res, { level, journeyId, chapterId, legacy = false }) {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Invitation management requires MongoDB' });
+  if (!['journey', 'chapter'].includes(level)) return res.status(400).json({ message: 'Invitation level must be journey or chapter' });
+  if (!validObjectId(journeyId)) return res.status(400).json({ message: 'A valid journey ID is required to generate an invitation' });
+  if (level === 'chapter' && !validObjectId(chapterId)) return res.status(400).json({ message: 'A valid chapter ID is required for a chapter invitation' });
+
+  const journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+  const chapter = level === 'chapter'
+    ? await Stage.findOne({ _id: chapterId, journey: journey._id })
+    : null;
+  if (level === 'chapter' && !chapter) return res.status(404).json({ message: 'Chapter not found in this journey' });
+
+  const { label, verificationCode: providedCode, expiresAt, expiresInDays, maxScans, bypassSequentialUnlock } = req.body || {};
+  if (label !== undefined && (typeof label !== 'string' || label.trim().length > 100)) {
+    return res.status(400).json({ message: 'Invitation label must be 100 characters or fewer' });
+  }
+  if (providedCode !== undefined && (typeof providedCode !== 'string' || providedCode.length < 10 || providedCode.length > 128)) {
+    return res.status(400).json({ message: 'Private verification code must be 10–128 characters' });
+  }
+  if (expiresAt !== undefined && expiresInDays !== undefined) {
+    return res.status(400).json({ message: 'Provide either expiresAt or expiresInDays, not both' });
+  }
   let expirationDate;
-  if (expiresAt) {
+  if (expiresAt !== undefined && expiresAt !== null && expiresAt !== '') {
     expirationDate = new Date(expiresAt);
-    if (Number.isNaN(expirationDate.getTime()) || expirationDate <= new Date()) return res.status(400).json({ message: 'Expiry must be a valid future date' });
+    if (Number.isNaN(expirationDate.getTime()) || expirationDate <= new Date()) {
+      return res.status(400).json({ message: 'Expiry must be a valid future date' });
+    }
+  } else if (expiresInDays !== undefined && expiresInDays !== null) {
+    if (![1, 7, 30].includes(Number(expiresInDays))) {
+      return res.status(400).json({ message: 'Expiry must be 1, 7, 30 days, or never' });
+    }
+    expirationDate = new Date(Date.now() + Number(expiresInDays) * 24 * 60 * 60 * 1000);
   }
-  let journey;
-  if (process.env.MONGODB_URI) {
-    if (!validObjectId(journeyId)) return res.status(400).json({ message: 'A valid journey ID is required to generate an invitation' });
-    journey = await Journey.findOne({ _id: journeyId, admin: req.user.id });
-    if (!journey) return res.status(404).json({ message: 'Journey not found' });
-    if (journey.status !== 'active') return res.status(409).json({ message: 'Activate the journey before generating an invitation' });
-    if (!await Stage.exists({ journey: journey._id, status: 'active' })) return res.status(409).json({ message: 'Publish an available stage before generating an invitation' });
+  if (maxScans !== undefined && maxScans !== null && maxScans !== 'unlimited' && ![1, 5].includes(Number(maxScans))) {
+    return res.status(400).json({ message: 'Maximum scans must be 1, 5, or unlimited' });
   }
+  if (level === 'journey' && bypassSequentialUnlock === true) {
+    return res.status(400).json({ message: 'Sequential unlock bypass is only available for chapter invitations' });
+  }
+  if (bypassSequentialUnlock !== undefined && typeof bypassSequentialUnlock !== 'boolean') {
+    return res.status(400).json({ message: 'Chapter unlock bypass must be true or false' });
+  }
+  if (legacy && journey.status !== 'active') {
+    return res.status(409).json({ message: 'Activate the journey before generating an invitation' });
+  }
+  if (legacy && !await Stage.exists({ journey: journey._id, status: 'active' })) {
+    return res.status(409).json({ message: 'Publish an available stage before generating an invitation' });
+  }
+
+  const token = crypto.randomBytes(32).toString('base64url');
+  const verificationCode = providedCode || crypto.randomBytes(18).toString('base64url');
   const recipientUrl = `${process.env.CLIENT_ORIGIN || 'http://localhost:5173'}/invite/${token}`;
   const [svg, png] = await Promise.all([
     qrcode.toString(recipientUrl, { type: 'svg', width: 480, margin: 2 }),
     qrcode.toDataURL(recipientUrl, { width: 480, margin: 2 })
   ]);
-  let invitation;
-  if (!process.env.MONGODB_URI) {
-    invitation = { _id: 'demo-qr', journeyId: journeyId || demo.journey._id, label: label?.trim(), expiresAt };
-  } else {
-    invitation = await QRInvitation.create({
-      journey: journey._id,
-      label: label?.trim() || undefined,
-      tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
-      verificationCodeHash: crypto.createHash('sha256').update(verificationCode).digest('hex'),
-      expiresAt: expirationDate
-    });
-  }
-  res.status(201).json({ invitationId: invitation._id, label: invitation.label || '', recipientUrl, svg, png, expiresAt: expirationDate || null });
+  const invitation = await QRInvitation.create({
+    journey: journey._id,
+    level,
+    chapterId: chapter?._id || null,
+    bypassSequentialUnlock: level === 'chapter' && bypassSequentialUnlock === true,
+    label: label?.trim() || undefined,
+    tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
+    tokenCiphertext: encryptInvitationToken(token),
+    verificationCodeHash: crypto.createHash('sha256').update(verificationCode).digest('hex'),
+    expiresAt: expirationDate,
+    maxScans: maxScans === undefined || maxScans === null || maxScans === 'unlimited' ? null : Number(maxScans)
+  });
+  const response = {
+    invitationId: invitation._id,
+    label: invitation.label || '',
+    journeyId: String(journey._id),
+    chapterId: chapter ? String(chapter._id) : null,
+    level,
+    bypassSequentialUnlock: invitation.bypassSequentialUnlock,
+    qrUrl: recipientUrl,
+    qrDataUrl: png,
+    verificationCode,
+    recipientUrl,
+    svg,
+    png,
+    expiresAt: expirationDate || null
+  };
+  return res.status(201).json(response);
+}
+
+app.post('/api/admin/qr', auth('admin'), async (req, res) => {
+  return createQrInvitation(req, res, { level: 'journey', journeyId: req.body?.journeyId, legacy: true });
+});
+
+app.post('/api/admin/journeys/:jid/invitations', auth('admin'), async (req, res) => {
+  return createQrInvitation(req, res, { level: 'journey', journeyId: req.params.jid });
+});
+
+app.post('/api/admin/journeys/:jid/chapters/:cid/invitations', auth('admin'), async (req, res) => {
+  return createQrInvitation(req, res, { level: 'chapter', journeyId: req.params.jid, chapterId: req.params.cid });
+});
+
+app.get('/api/admin/invitations', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ invitations: [] });
+  const validStatuses = ['active', 'cancelled', 'used', 'expired'];
+  const { journeyId, status, level } = req.query;
+  if (journeyId && !validObjectId(journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  if (status && !validStatuses.includes(status)) return res.status(400).json({ message: 'Invitation status filter is invalid' });
+  if (level && !['journey', 'chapter'].includes(level)) return res.status(400).json({ message: 'Invitation level filter is invalid' });
+  const journeys = await Journey.find({
+    admin: req.user.id,
+    ...(journeyId ? { _id: journeyId } : {})
+  }).select('_id').lean();
+  if (journeyId && !journeys.length) return res.status(404).json({ message: 'Journey not found' });
+  const invitationQuery = {
+    journey: { $in: journeys.map(journey => journey._id) },
+    ...(level ? { level } : {})
+  };
+  const invitations = await QRInvitation.find(invitationQuery)
+    .select('-tokenHash -verificationCodeHash +tokenCiphertext')
+    .sort({ createdAt: -1 })
+    .populate('journey', 'title recipientName')
+    .populate('chapterId', 'title number')
+    .populate('verifiedRecipient', 'name');
+  const now = new Date();
+  const filtered = invitations.filter(invitation => !status || getInvitationStatus(invitation, now) === status);
+  const records = await Promise.all(filtered.map(async invitation => {
+    if (getInvitationStatus(invitation, now) !== 'active' || !invitation.tokenCiphertext) {
+      return getInvitationPublicRecord(invitation, null, null);
+    }
+    const token = decryptInvitationToken(invitation.tokenCiphertext);
+    const qrDataUrl = await qrcode.toDataURL(`${process.env.CLIENT_ORIGIN || 'http://localhost:5173'}/invite/${token}`, { width: 360, margin: 2 });
+    return getInvitationPublicRecord(invitation, token, qrDataUrl);
+  }));
+  res.json({ invitations: records });
 });
 
 app.get('/api/admin/qr', auth('admin'), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.json({ invitations: [] });
   const journeys = await Journey.find({ admin: req.user.id }).select('_id');
-  const invitations = await QRInvitation.find({ journey: { $in: journeys.map(j => j._id) } }).select('-tokenHash -verificationCodeHash').sort({ createdAt: -1 }).populate('journey', 'title');
-  res.json({ invitations });
+  const invitations = await QRInvitation.find({ journey: { $in: journeys.map(journey => journey._id) } })
+    .select('-tokenHash -tokenCiphertext -verificationCodeHash')
+    .sort({ createdAt: -1 }).populate('journey', 'title');
+  res.json({ invitations: invitations.map(invitation => ({
+    ...invitation.toObject(),
+    status: getInvitationStatus(invitation),
+    scanCount: invitation.scans?.length || 0
+  })) });
+});
+
+app.get('/api/admin/delivery-status', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ journeys: [], summary: { total: 0, published: 0, drafts: 0, activeQrs: 0, cancelledQrs: 0, verifiedRecipients: 0 } });
+  const journeys = await Journey.find({ admin: req.user.id })
+    .select('_id title recipientName status publicationStatus publishedAt journeyOrder createdAt')
+    .sort({ journeyOrder: 1, createdAt: -1 }).lean();
+  const journeyIds = journeys.map(journey => journey._id);
+  const [stages, invitations, sessions, progress] = await Promise.all([
+    Stage.find({ journey: { $in: journeyIds } }).select('_id journey status').lean(),
+    QRInvitation.find({ journey: { $in: journeyIds } }).select('journey status revokedAt usedAt expiresAt scans').lean(),
+    JourneySession.find({ journey: { $in: journeyIds }, verifiedAt: { $exists: true }, recipient: { $exists: true } })
+      .select('journey recipient verifiedAt').lean(),
+    JourneyProgress.find({ journey: { $in: journeyIds } }).select('journey recipient status completedAt').lean()
+  ]);
+  const now = new Date();
+  const deliveryJourneys = journeys.map(journey => {
+    const journeyStages = stages.filter(stage => String(stage.journey) === String(journey._id));
+    const journeyInvitations = invitations.filter(invitation => String(invitation.journey) === String(journey._id));
+    const journeySessions = sessions.filter(session => String(session.journey) === String(journey._id));
+    const journeyProgress = progress.filter(row => String(row.journey) === String(journey._id));
+    const isPublished = isPublishedJourney(journey);
+    const hasActiveQr = journeyInvitations.some(invitation => getInvitationStatus(invitation, now) === 'active');
+    const hasQr = journeyInvitations.some(invitation => ['active', 'used'].includes(getInvitationStatus(invitation, now)));
+    const completed = journeyProgress.some(row => row.status === 'completed');
+    const inProgress = journeyProgress.some(row => ['in_progress', 'completed'].includes(row.status))
+      || journeyStages.some(stage => stage.status === 'completed');
+    const pipeline = [
+      { key: 'created', label: 'Created', complete: true, reason: null },
+      { key: 'published', label: 'Published', complete: isPublished, reason: isPublished ? null : journey.status === 'paused' ? 'Paused — activate to deliver' : 'Draft — publish first' },
+      { key: 'qrReady', label: 'QR ready', complete: hasQr, reason: hasQr ? null : 'No active QR — generate one' },
+      { key: 'verified', label: 'Recipient verified', complete: journeySessions.length > 0, reason: journeySessions.length ? null : 'Waiting for recipient to scan and verify' },
+      { key: 'inProgress', label: 'In progress', complete: inProgress, reason: inProgress ? null : 'Recipient has not started yet' }
+    ];
+    return {
+      ...journey,
+      published: isPublished,
+      hasActiveQr,
+      hasQr,
+      completed,
+      verifiedRecipientCount: new Set(journeySessions.map(session => String(session.recipient))).size,
+      invitationCounts: journeyInvitations.reduce((counts, invitation) => {
+        const state = getInvitationStatus(invitation, now);
+        counts[state] = (counts[state] || 0) + 1;
+        return counts;
+      }, {}),
+      chapterCount: journeyStages.length,
+      completedChapterCount: journeyStages.filter(stage => stage.status === 'completed').length,
+      inProgress,
+      pipeline
+    };
+  });
+  const invitationCounts = invitations.reduce((counts, invitation) => {
+    const state = getInvitationStatus(invitation, now);
+    counts[state] = (counts[state] || 0) + 1;
+    return counts;
+  }, {});
+  res.json({
+    journeys: deliveryJourneys,
+    summary: {
+      total: journeys.length,
+      published: deliveryJourneys.filter(journey => journey.published).length,
+      drafts: journeys.filter(journey => journey.publicationStatus === 'draft' || (!journey.publicationStatus && journey.status === 'draft')).length,
+      activeQrs: invitationCounts.active || 0,
+      cancelledQrs: invitationCounts.cancelled || 0,
+      verifiedRecipients: new Set(sessions.map(session => String(session.recipient))).size
+    }
+  });
+});
+
+app.post('/api/admin/journeys/publish-drafts', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Journey publishing requires MongoDB' });
+  const drafts = await Journey.find({
+    admin: req.user.id,
+    $or: [
+      { publicationStatus: 'draft' },
+      { publicationStatus: { $exists: false }, status: 'draft' }
+    ]
+  }).select('_id title').lean();
+  const published = [];
+  for (const journey of drafts) {
+    if (!await Stage.exists({ journey: journey._id })) continue;
+    const result = await Journey.updateOne(
+      { _id: journey._id, admin: req.user.id },
+      { $set: { status: 'active', publicationStatus: 'published', publishedAt: new Date() } }
+    );
+    if (result.modifiedCount) published.push({ _id: journey._id, title: journey.title });
+  }
+  res.json({ published, publishedCount: published.length, skippedWithoutChapters: drafts.length - published.length });
+});
+
+app.get('/api/admin/audit/chapter-unlocks', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ unlocks: [] });
+  const { journeyId } = req.query;
+  if (journeyId && !validObjectId(journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const journeys = await Journey.find({
+    admin: req.user.id,
+    ...(journeyId ? { _id: journeyId } : {})
+  }).select('_id').lean();
+  if (journeyId && !journeys.length) return res.status(404).json({ message: 'Journey not found' });
+  const unlocks = await ChapterUnlockException.find({ journeyId: { $in: journeys.map(journey => journey._id) } })
+    .sort({ unlockedAt: -1 })
+    .populate('recipientId', 'name email')
+    .populate('journeyId', 'title')
+    .populate('chapterId', 'title number')
+    .populate('invitationId', 'label level')
+    .lean();
+  res.json({ unlocks });
 });
 
 app.post('/api/invitations/:token/scan', async (req, res) => {
@@ -1990,12 +2402,38 @@ app.post('/api/invitations/:token/scan', async (req, res) => {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return res.status(400).json({ message: 'Invalid invitation' });
   if (process.env.MONGODB_URI) {
     const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-    const invitation = await QRInvitation.findOne({ tokenHash, revokedAt: { $exists: false }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).populate('journey');
+    const invitation = await QRInvitation.findOne({ tokenHash }).populate('journey');
     if (!invitation) return res.status(404).json({ message: 'Invitation is invalid, expired or revoked' });
-    if (invitation.usedAt) return res.status(409).json({ message: 'This invitation has already been claimed. Sign in to continue.' });
-    if (invitation.journey.status !== 'active') return res.status(403).json({ message: 'This journey is not active yet' });
+    const invitationStatus = getInvitationStatus(invitation);
+    if (invitationStatus === 'cancelled') return res.status(410).json({ error: 'INVITATION_CANCELLED', message: 'This QR was cancelled by admin.' });
+    if (invitationStatus === 'expired') return res.status(410).json({ error: 'INVITATION_EXPIRED', message: 'This QR invitation has expired.' });
+    if (invitationStatus === 'used') return res.status(409).json({ message: 'This invitation has already been claimed. Sign in to continue.' });
+    if (!isPublishedJourney(invitation.journey)) return res.status(403).json({ error: 'JOURNEY_NOT_PUBLISHED', message: 'This journey is not published yet.' });
+    const chapter = invitation.chapterId
+      ? await Stage.findOne({ _id: invitation.chapterId, journey: invitation.journey._id }).select('title number')
+      : null;
+    if (invitation.level === 'chapter' && !chapter) return res.status(410).json({ message: 'This chapter invitation is no longer available.' });
     const now = new Date();
     const device = getDeviceCategory(req.headers['user-agent'] || '');
+    const alreadyScanned = invitation.scans?.some(scan => scan.device === device);
+    let newlyRecordedScan = false;
+    if (!alreadyScanned) {
+      const scanFilter = { _id: invitation._id, 'scans.device': { $ne: device } };
+      if (invitation.maxScans !== null && invitation.maxScans !== undefined) {
+        scanFilter.$expr = { $lt: [{ $size: { $ifNull: ['$scans', []] } }, invitation.maxScans] };
+      }
+      const scanRecorded = await QRInvitation.updateOne(
+        scanFilter,
+        { $push: { scans: { $each: [{ at: now, device }], $slice: -100 } } }
+      );
+      newlyRecordedScan = scanRecorded.modifiedCount > 0;
+      if (!scanRecorded.modifiedCount) {
+        const latestInvitation = await QRInvitation.findById(invitation._id).select('scans maxScans');
+        if (!latestInvitation?.scans?.some(scan => scan.device === device)) {
+          return res.status(409).json({ error: 'INVITATION_SCAN_LIMIT', message: 'This QR has reached its scan limit.' });
+        }
+      }
+    }
     const pendingSession = await JourneySession.findOne({
       journey: invitation.journey._id, qrInvitation: invitation._id, device,
       verifiedAt: { $exists: false }, scanStatus: 'scanned'
@@ -2014,15 +2452,11 @@ app.post('/api/invitations/:token/scan', async (req, res) => {
         if (error.code !== 11000) throw error;
       }
     }
-    const scanRecorded = await QRInvitation.updateOne(
-      { _id: invitation._id, 'scans.device': { $ne: device } },
-      { $push: { scans: { $each: [{ at: now, device }], $slice: -100 } } }
-    );
-    if (scanRecorded.modifiedCount) {
+    if (newlyRecordedScan) {
       await createNotification({
         user: invitation.journey.admin,
         title: 'Invitation scanned',
-        message: 'A recipient opened the private journey invitation.',
+        message: `A recipient opened a private ${invitation.level === 'chapter' ? 'chapter' : 'journey'} invitation.`,
         type: 'invitation_scanned',
         relatedRecordId: invitation._id,
         journey: invitation.journey._id,
@@ -2034,7 +2468,10 @@ app.post('/api/invitations/:token/scan', async (req, res) => {
     return res.json({
       requiresVerification: true,
       journeyTitle: invitation.journey.title,
-      recipientName: invitation.journey.recipientName
+      recipientName: invitation.journey.recipientName,
+      level: invitation.level || 'journey',
+      chapterId: chapter?._id || null,
+      chapterTitle: chapter?.title || null
     });
   }
   return res.json({ requiresVerification: true });
@@ -2045,14 +2482,18 @@ app.post('/api/invitations/:token/verify', async (req, res) => {
   if (!email) return res.status(400).json({ message: 'Verification email is required' });
   if (!invitationCode || typeof invitationCode !== 'string') return res.status(400).json({ message: 'Private invitation code is required' });
   if (process.env.MONGODB_URI) {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(req.params.token)) return res.status(400).json({ message: 'Invalid invitation' });
     const tokenHash = crypto.createHash('sha256').update(req.params.token).digest('hex');
-    const invitation = await QRInvitation.findOne({ tokenHash, revokedAt: { $exists: false }, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }).populate('journey');
+    const invitation = await QRInvitation.findOne({ tokenHash }).populate('journey');
     if (!invitation) return res.status(404).json({ message: 'Invitation is invalid, expired or revoked' });
-    if (invitation.usedAt) return res.status(409).json({ message: 'This invitation has already been claimed. Sign in to continue.' });
+    const invitationStatus = getInvitationStatus(invitation);
+    if (invitationStatus === 'cancelled') return res.status(410).json({ error: 'INVITATION_CANCELLED', message: 'This QR was cancelled by admin.' });
+    if (invitationStatus === 'expired') return res.status(410).json({ error: 'INVITATION_EXPIRED', message: 'This QR invitation has expired.' });
+    if (invitationStatus === 'used') return res.status(409).json({ message: 'This invitation has already been claimed. Sign in to continue.' });
     if (invitation.journey.recipientEmail && invitation.journey.recipientEmail.toLowerCase() !== email.toLowerCase()) {
       return res.status(403).json({ message: 'This invitation was issued to a different email address' });
     }
-    if (invitation.journey.status !== 'active') return res.status(403).json({ message: 'This journey is not active yet' });
+    if (!isPublishedJourney(invitation.journey)) return res.status(403).json({ error: 'JOURNEY_NOT_PUBLISHED', message: 'This journey is not published yet.' });
     if (!invitation.verificationCodeHash) return res.status(403).json({ message: 'This invitation has no verification code configured' });
     const submittedHash = crypto.createHash('sha256').update(invitationCode).digest();
     const expectedHash = Buffer.from(invitation.verificationCodeHash, 'hex');
@@ -2066,11 +2507,29 @@ app.post('/api/invitations/:token/verify', async (req, res) => {
     if (!pendingSession) return res.status(403).json({ message: 'Scan this invitation before verifying it' });
     let user = await User.findOne({ email: email.toLowerCase() }).select('+authVersion');
     if (user && user.role !== 'recipient') return res.status(409).json({ message: 'This email is already registered for another account role' });
+    const assignedRecipientIds = (invitation.journey.recipientAssignments || []).map(id => String(id));
+    if (!user && assignedRecipientIds.length) {
+      return res.status(403).json({ message: 'This invitation is assigned to another recipient' });
+    }
+    if (user && assignedRecipientIds.length && !assignedRecipientIds.includes(String(user._id))) {
+      return res.status(403).json({ message: 'This invitation is assigned to another recipient' });
+    }
     if (!user && (!password || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72)) return res.status(400).json({ message: 'Choose a recipient password of 12–72 bytes' });
     if (!user) user = await User.create({ name: invitation.journey.recipientName, email: email.toLowerCase(), passwordHash: await bcrypt.hash(password, 12), role: 'recipient' });
+    if (assignedRecipientIds.length && !assignedRecipientIds.includes(String(user._id))) {
+      return res.status(403).json({ message: 'This invitation is assigned to another recipient' });
+    }
+    if (invitation.level === 'chapter' && !await Stage.exists({ _id: invitation.chapterId, journey: invitation.journey._id })) {
+      return res.status(410).json({ message: 'This chapter invitation is no longer available.' });
+    }
     const claimedInvitation = await QRInvitation.findOneAndUpdate(
-      { _id: invitation._id, usedAt: { $exists: false } },
-      { $set: { usedAt: new Date(), verifiedRecipient: user._id } },
+      {
+        _id: invitation._id,
+        usedAt: { $exists: false },
+        revokedAt: { $exists: false },
+        status: { $nin: ['cancelled', 'revoked'] }
+      },
+      { $set: { usedAt: new Date(), status: 'used', verifiedRecipient: user._id } },
       { returnDocument: 'after' }
     );
     if (!claimedInvitation) return res.status(409).json({ message: 'This invitation has already been claimed. Sign in to continue.' });
@@ -2080,6 +2539,33 @@ app.post('/api/invitations/:token/verify', async (req, res) => {
       { sort: { createdAt: -1 }, returnDocument: 'after' }
     );
     if (!session) return res.status(403).json({ message: 'Scan this invitation before verifying it' });
+    if (!assignedRecipientIds.length) {
+      await Journey.updateOne({ _id: invitation.journey._id }, { $addToSet: { recipientAssignments: user._id } });
+    }
+    if (invitation.level === 'chapter' && invitation.bypassSequentialUnlock) {
+      const unlockedAt = new Date();
+      const exceptionExpiry = getExceptionExpiry(invitation.expiresAt, unlockedAt);
+      await ChapterUnlockException.updateOne(
+        {
+          recipientId: user._id,
+          journeyId: invitation.journey._id,
+          chapterId: invitation.chapterId,
+          invitationId: invitation._id
+        },
+        {
+          $setOnInsert: {
+            recipientId: user._id,
+            journeyId: invitation.journey._id,
+            chapterId: invitation.chapterId,
+            invitationId: invitation._id,
+            reason: 'special_qr',
+            unlockedAt,
+            expiresAt: exceptionExpiry
+          }
+        },
+        { upsert: true }
+      );
+    }
     await createNotification({
       user: invitation.journey.admin,
       title: 'Recipient verified',
@@ -2093,25 +2579,667 @@ app.post('/api/invitations/:token/verify', async (req, res) => {
       query: { journeyId: invitation.journey._id, recordId: user._id, recipientId: user._id, invitationId: invitation._id }
     });
     establishSession(res, user);
-    return res.json({ user: { id: user._id, name: user.name, email: user.email, role: 'recipient' } });
+    const redirectTo = invitation.level === 'chapter' && invitation.chapterId
+      ? `/recipient/journey/${invitation.journey._id}/chapter/${invitation.chapterId}`
+      : `/recipient?journeyId=${invitation.journey._id}`;
+    return res.json({
+      user: { id: user._id, name: user.name, email: user.email, role: 'recipient' },
+      journeyId: String(invitation.journey._id),
+      chapterId: invitation.chapterId ? String(invitation.chapterId) : null,
+      level: invitation.level || 'journey',
+      redirectTo
+    });
   }
   const user = { _id: 'demo-recipient', name: 'My Favorite Person', email, role: 'recipient' };
   establishSession(res, user);
   res.json({ user: { id: user._id, name: user.name, email, role: 'recipient' } });
 });
 
+app.get('/api/recipient/journeys', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.json({ journeys: [demo.journey], progress: {} });
+
+  const sessions = await JourneySession.find({
+    recipient: req.user.id,
+    verifiedAt: { $exists: true }
+  }).select('journey verifiedAt').lean();
+  const journeyIds = [...new Set(sessions.map(session => String(session.journey)).filter(Boolean))];
+  if (!journeyIds.length) return res.status(404).json({ message: 'No verified journeys are associated with this recipient account' });
+
+  const journeys = await Journey.find({
+    _id: { $in: journeyIds },
+    $or: [
+      { publicationStatus: 'published', status: { $in: ['active', 'completed'] } },
+      { publicationStatus: { $exists: false }, status: { $in: ['active', 'completed'] } },
+      { publicationStatus: null, status: { $in: ['active', 'completed'] } }
+    ]
+  }).sort({ journeyOrder: 1, publishedAt: -1, createdAt: -1 }).lean();
+  const progressRows = await JourneyProgress.find({
+    recipient: req.user.id,
+    journey: { $in: journeys.map(journey => journey._id) }
+  }).lean();
+  const progressByJourney = new Map(progressRows.map(row => [String(row.journey), row]));
+
+  const cards = await Promise.all(journeys.map(async journey => {
+    const [stageCount, completedCount] = await Promise.all([
+      Stage.countDocuments({ journey: journey._id, status: { $ne: 'draft' } }),
+      Stage.countDocuments({ journey: journey._id, status: 'completed' })
+    ]);
+    const progress = progressByJourney.get(String(journey._id));
+    const percent = progress?.progressPercentage
+      ?? (stageCount ? Math.round(completedCount / stageCount * 100) : 0);
+    return {
+      _id: journey._id,
+      title: journey.title,
+      subtitle: journey.subtitle || '',
+      description: journey.description || '',
+      coverImage: journey.coverImage || '',
+      theme: journey.theme || {},
+      status: progress?.status || 'not_started',
+      currentChapterId: progress?.currentChapterId || null,
+      stageCount,
+      completedChapterCount: completedCount,
+      progressPercentage: percent,
+      lastVisitedAt: progress?.lastVisitedAt || null,
+      completedAt: progress?.completedAt || null,
+      averageRating: progress?.averageRating || 0,
+      allowRevisit: journey.completionExperience?.allowRevisit !== false,
+      newChapterAvailable: progress?.status === 'completed' && stageCount > (progress?.completedChapterIds?.length || 0),
+      estimatedMinutes: journey.settings?.estimatedMinutes || 0
+    };
+  }));
+  res.json({ journeys: cards });
+});
+
+function chapterBlocksForStage(stage) {
+  const configured = stage.experience?.blocks?.filter(block => block.enabled !== false);
+  if (configured?.length) return configured.map(block => ({
+    id: block.id,
+    type: block.type,
+    title: block.title || '',
+    body: block.body || '',
+    required: Boolean(block.required || !block.optional),
+    optional: block.optional,
+    config: block.config || {},
+    ratingSettings: block.ratingSettings || {}
+  }));
+  if (stage.letter?.paragraphs?.length) return [{
+    id: 'letter', type: 'romantic_letter', title: stage.letter.heading || 'A letter for you',
+    body: stage.letter.paragraphs.join('\n'), required: true, optional: false, config: {}, ratingSettings: {}
+  }];
+  return [{ id: 'completion', type: 'completion_screen', title: 'A beautiful moment', body: stage.completionMessage || '', required: false, optional: true, config: {}, ratingSettings: {} }];
+}
+
+async function authorizeChapterRequest(req, res) {
+  if (!process.env.MONGODB_URI) {
+    res.status(503).json({ message: 'Chapter progress requires MongoDB' });
+    return null;
+  }
+  const access = await requireChapterUnlocked(req.user.id, req.params.journeyId, req.params.chapterId);
+  if (access.status) {
+    res.status(access.status).json(access.body);
+    return null;
+  }
+  if (req.method !== 'GET') {
+    const readOnlyRequested = req.query.readOnly === 'true';
+    const journeyProgress = await JourneyProgress.findOne({
+      journey: req.params.journeyId,
+      recipient: req.user.id
+    }).select('revisitMode');
+    if (readOnlyRequested || journeyProgress?.revisitMode) {
+      res.status(403).json({
+        error: 'JOURNEY_READ_ONLY',
+        message: 'A sweet memory — this journey is open only for looking in revisit mode.'
+      });
+      return null;
+    }
+  }
+  return { session: access.session, stage: access.chapter };
+}
+
+app.get('/api/recipient/journeys/:journeyId/chapters/:chapterId', auth('recipient'), async (req, res) => {
+  const access = await authorizeChapterRequest(req, res);
+  if (!access) return;
+  const { stage, session } = access;
+  const blocks = chapterBlocksForStage(stage);
+  const now = new Date();
+  let progress = await ChapterProgress.findOne({
+    journey: session.journey, chapter: stage._id, recipient: req.user.id
+  });
+  if (!progress) {
+    progress = await ChapterProgress.create({
+      journey: session.journey,
+      chapter: stage._id,
+      recipient: req.user.id,
+      status: 'available',
+      currentBlockId: blocks[0]?.id || null,
+      completedBlockIds: [],
+      draftResponses: {},
+      uploadRefs: {},
+      lastSavedAt: now
+    });
+  }
+  res.json({
+    chapter: {
+      _id: stage._id,
+      title: stage.title,
+      subtitle: stage.subtitle,
+      description: stage.description,
+      experienceType: stage.type,
+      experience: stage.experience,
+      completionRules: stage.completionRules,
+      blocks
+    },
+    progress: {
+      status: progress.status,
+      currentBlockId: progress.currentBlockId || blocks[0]?.id || null,
+      completedBlockIds: progress.completedBlockIds || [],
+      draftResponses: progress.draftResponses || {},
+      uploadRefs: progress.uploadRefs || {},
+      rating: progress.rating || null,
+      emoji: progress.emoji || null,
+      favoritePart: progress.favoritePart || '',
+      feedback: progress.feedback || '',
+      lastSavedAt: progress.lastSavedAt || null
+    }
+  });
+});
+
+app.post('/api/recipient/journeys/:journeyId/chapters/:chapterId/start', auth('recipient'), async (req, res) => {
+  const access = await authorizeChapterRequest(req, res);
+  if (!access) return;
+  const { stage, session } = access;
+  const blocks = chapterBlocksForStage(stage);
+  const now = new Date();
+  const previous = await ChapterProgress.findOne({
+    journey: session.journey,
+    chapter: stage._id,
+    recipient: req.user.id
+  });
+  const resumeBlockId = previous?.currentBlockId
+    && blocks.some(block => block.id === previous.currentBlockId)
+    ? previous.currentBlockId
+    : blocks[0]?.id || null;
+  const progress = await ChapterProgress.findOneAndUpdate(
+    { journey: session.journey, chapter: stage._id, recipient: req.user.id },
+    {
+      $set: {
+        status: 'in_progress',
+        currentBlockId: resumeBlockId,
+        lastSavedAt: now
+      },
+      $setOnInsert: {
+        journey: session.journey,
+        chapter: stage._id,
+        recipient: req.user.id,
+        completedBlockIds: [],
+        draftResponses: {},
+        uploadRefs: {},
+        startedAt: now
+      }
+    },
+    { upsert: true, returnDocument: 'after', runValidators: true }
+  );
+  if (!progress.startedAt) {
+    await ChapterProgress.updateOne({ _id: progress._id }, { $set: { startedAt: now } });
+  }
+  await JourneyProgress.findOneAndUpdate(
+    { journey: session.journey, recipient: req.user.id },
+    { $set: { status: 'in_progress', currentChapterId: stage._id, currentBlockId: resumeBlockId, lastVisitedAt: now }, $setOnInsert: { startedAt: now } },
+    { upsert: true, returnDocument: 'after', runValidators: true }
+  );
+  res.json({ progress: { status: progress.status, currentBlockId: progress.currentBlockId, draftResponses: progress.draftResponses || {}, uploadRefs: progress.uploadRefs || {} }, currentBlockId: progress.currentBlockId });
+});
+
+app.patch('/api/recipient/journeys/:journeyId/chapters/:chapterId/blocks/:blockId', auth('recipient'), async (req, res) => {
+  const access = await authorizeChapterRequest(req, res);
+  if (!access) return;
+  const { stage, session } = access;
+  const blocks = chapterBlocksForStage(stage);
+  if (!blocks.some(block => block.id === req.params.blockId)) return res.status(404).json({ message: 'Block not found in this chapter' });
+  const draft = req.body?.draft ?? {};
+  const answers = req.body?.answers;
+  const uploadRefs = req.body?.uploadRefs;
+  const now = new Date();
+  const previous = await ChapterProgress.findOne({ journey: session.journey, chapter: stage._id, recipient: req.user.id });
+  const draftResponses = { ...(previous?.draftResponses || {}) };
+  draftResponses[req.params.blockId] = draft;
+  const answersValue = answers === undefined ? (previous?.answers || {}) : answers;
+  const progress = await ChapterProgress.findOneAndUpdate(
+    { journey: session.journey, chapter: stage._id, recipient: req.user.id },
+    {
+      $set: {
+        status: 'in_progress',
+        currentBlockId: req.params.blockId,
+        draftResponses,
+        answers: answersValue,
+        ...(Array.isArray(uploadRefs) ? { uploadRefs: { ...(previous?.uploadRefs || {}), [req.params.blockId]: uploadRefs } } : {}),
+        lastSavedAt: now
+      },
+      $setOnInsert: { journey: session.journey, chapter: stage._id, recipient: req.user.id, completedBlockIds: [] }
+    },
+    { upsert: true, returnDocument: 'after', runValidators: true }
+  );
+  await JourneyProgress.findOneAndUpdate(
+    { journey: session.journey, recipient: req.user.id },
+    { $set: { status: 'in_progress', currentChapterId: stage._id, currentBlockId: req.params.blockId, lastVisitedAt: now } },
+    { upsert: true, setDefaultsOnInsert: true }
+  );
+  res.json({ saved: true, savedAt: now.toISOString(), progress: { currentBlockId: progress.currentBlockId, draftResponses: progress.draftResponses || {} } });
+});
+
+app.post('/api/recipient/journeys/:journeyId/chapters/:chapterId/blocks/:blockId/complete', auth('recipient'), async (req, res) => {
+  const access = await authorizeChapterRequest(req, res);
+  if (!access) return;
+  const { stage, session } = access;
+  const blocks = chapterBlocksForStage(stage);
+  const block = blocks.find(item => item.id === req.params.blockId);
+  if (!block) return res.status(404).json({ message: 'Block not found in this chapter' });
+  const progress = await ChapterProgress.findOne({ journey: session.journey, chapter: stage._id, recipient: req.user.id });
+  const index = blocks.findIndex(item => item.id === req.params.blockId);
+  if (block.config?.requiresPreviousBlock !== false) {
+    const missingPrevious = blocks
+      .slice(0, index)
+      .filter(previousBlock => previousBlock.required || previousBlock.config?.required)
+      .map(previousBlock => previousBlock.id)
+      .filter(id => !(progress?.completedBlockIds || []).includes(id));
+    if (missingPrevious.length) {
+      return res.status(400).json({
+        error: 'PREVIOUS_BLOCK_REQUIRED',
+        message: 'Complete the previous block before this moment.',
+        missing: missingPrevious
+      });
+    }
+  }
+  const draft = progress?.draftResponses?.[req.params.blockId] || req.body?.draft || {};
+  if ((block.required || block.config?.required) && typeof draft === 'object' && Object.keys(draft).length === 0) {
+    return res.status(400).json({ message: 'Complete this little moment before continuing.' });
+  }
+  if ((block.required || block.config?.required) && typeof draft === 'string' && !draft.trim()) {
+    return res.status(400).json({ message: 'Add a little response before continuing.' });
+  }
+  const now = new Date();
+  const completedBlockIds = [...new Set([...(progress?.completedBlockIds || []), req.params.blockId])];
+  const nextBlockId = blocks[index + 1]?.id || null;
+  await ChapterProgress.findOneAndUpdate(
+    { journey: session.journey, chapter: stage._id, recipient: req.user.id },
+    { $set: { status: nextBlockId ? 'in_progress' : 'in_progress', completedBlockIds, currentBlockId: nextBlockId || req.params.blockId, lastSavedAt: now } },
+    { upsert: true, setDefaultsOnInsert: true }
+  );
+  await JourneyProgress.findOneAndUpdate(
+    { journey: session.journey, recipient: req.user.id },
+    { $set: { status: 'in_progress', currentChapterId: stage._id, currentBlockId: nextBlockId || req.params.blockId, lastVisitedAt: now } },
+    { upsert: true, setDefaultsOnInsert: true }
+  );
+  const requiredIds = (stage.completionRules?.requiredBlockIds || []).concat(block.required ? [block.id] : []);
+  const chapterComplete = requiredIds.length
+    ? requiredIds.every(id => completedBlockIds.includes(id))
+    : !nextBlockId;
+  res.json({ nextBlockId, chapterComplete });
+});
+
+app.post('/api/recipient/journeys/:journeyId/chapters/:chapterId/upload', auth('recipient'), async (req, res) => {
+  const access = await authorizeChapterRequest(req, res);
+  if (!access) return;
+  const { stage, session } = access;
+  const blockId = typeof req.body?.blockId === 'string' ? req.body.blockId : '';
+  const blocks = chapterBlocksForStage(stage);
+  if (!blockId || !blocks.some(block => block.id === blockId)) return res.status(400).json({ message: 'A valid block ID is required' });
+  if (!validObjectId(req.body?.uploadId || '')) return res.status(400).json({ message: 'A valid upload ID is required' });
+  const publicId = typeof req.body?.cloudinaryId === 'string' ? req.body.cloudinaryId.trim() : '';
+  if (!publicId) return res.status(400).json({ message: 'Cloudinary upload reference is required' });
+  let media = null;
+  if (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_SECRET) {
+    media = await MediaAsset.findById(req.body.uploadId);
+  }
+  const approvalRequired = Boolean(stage.completionRules?.requireCreatorApproval ?? stage.memory?.approvalRequired);
+  const uploadRef = {
+    blockId,
+    uploadId: req.body.uploadId,
+    cloudinaryId: publicId,
+    status: approvalRequired ? 'pending' : 'approved',
+    uploadedAt: new Date().toISOString()
+  };
+  const previous = await ChapterProgress.findOne({ journey: session.journey, chapter: stage._id, recipient: req.user.id });
+  const uploadRefs = { ...(previous?.uploadRefs || {}) };
+  uploadRefs[blockId] = { ...(Array.isArray(uploadRefs[blockId]) ? {} : uploadRefs[blockId] || {}), ...uploadRef };
+  await ChapterProgress.findOneAndUpdate(
+    { journey: session.journey, chapter: stage._id, recipient: req.user.id },
+    { $set: { status: 'in_progress', currentBlockId: blockId, uploadRefs, lastSavedAt: new Date() }, $setOnInsert: { journey: session.journey, chapter: stage._id, recipient: req.user.id, completedBlockIds: [], draftResponses: {} } },
+    { upsert: true, setDefaultsOnInsert: true }
+  );
+  const previewUrl = media?.secureUrl ? createPrivateMediaUrl(media, { attachment: false }).url : null;
+  res.status(201).json({ uploadId: req.body.uploadId, previewUrl, status: uploadRef.status });
+});
+
+app.get('/api/recipient/journeys/:journeyId/chapters/:chapterId/rating', auth('recipient'), async (req, res) => {
+  const access = await authorizeChapterRequest(req, res);
+  if (!access) return;
+  const progress = await ChapterProgress.findOne({
+    journey: access.session.journey,
+    chapter: access.stage._id,
+    recipient: req.user.id
+  }).select('rating emoji favoritePart feedback ratedAt');
+  if (!progress?.rating) return res.json({ rating: null });
+  res.json({
+    rating: formatRating(progress)
+  });
+});
+
+app.post('/api/recipient/journeys/:journeyId/chapters/:chapterId/rate', auth('recipient'), async (req, res) => {
+  const access = await authorizeChapterRequest(req, res);
+  if (!access) return;
+  const validation = validateRating(req.body);
+  if (!validation.valid) return res.status(400).json({ message: validation.message });
+  const now = new Date();
+  const progress = await ChapterProgress.findOneAndUpdate(
+    { journey: access.session.journey, chapter: access.stage._id, recipient: req.user.id },
+    { $set: {
+      rating: validation.stars,
+      emoji: typeof req.body?.emoji === 'string' ? req.body.emoji.slice(0, 40) : undefined,
+      feedback: typeof req.body?.feedback === 'string' ? req.body.feedback.slice(0, 2000) : undefined,
+      favoritePart: typeof req.body?.favoritePart === 'string' ? req.body.favoritePart.slice(0, 200) : undefined,
+      ratedAt: now,
+      lastSavedAt: now
+    } },
+    { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+  );
+  res.json({
+    saved: true,
+    rating: formatRating(progress, now),
+    savedAt: now.toISOString()
+  });
+});
+
+app.post('/api/recipient/journeys/:journeyId/chapters/:chapterId/complete', auth('recipient'), async (req, res) => {
+  const access = await authorizeChapterRequest(req, res);
+  if (!access) return;
+  const { stage, session } = access;
+  const blocks = chapterBlocksForStage(stage);
+  const progress = await ChapterProgress.findOne({ journey: session.journey, chapter: stage._id, recipient: req.user.id });
+  const evaluation = evaluateChapterCompletion(stage, progress);
+  if (!evaluation.complete) {
+    return res.status(400).json({
+      error: 'CHAPTER_INCOMPLETE',
+      message: 'A few required moments still need to be completed.',
+      missing: evaluation.missing
+    });
+  }
+  const now = new Date();
+  const chapters = await Stage.find({ journey: session.journey, status: { $ne: 'draft' } }).sort({ number: 1 }).select('_id number status title experience completionRules');
+  const index = chapters.findIndex(chapter => String(chapter._id) === String(stage._id));
+  const nextChapterId = chapters[index + 1]?._id || null;
+
+  if (!nextChapterId) {
+    const chapterProgressRows = await ChapterProgress.find({
+      journey: session.journey,
+      recipient: req.user.id
+    });
+    const progressByChapter = new Map(chapterProgressRows.map(row => [String(row.chapter), row]));
+    const missingFinal = [];
+    for (const chapter of chapters) {
+      const chapterProgress = chapter._id.toString() === stage._id.toString()
+        ? { ...evaluation, status: 'completed', completedBlockIds: progress?.completedBlockIds || [], rating: progress?.rating, uploadRefs: progress?.uploadRefs || {} }
+        : progressByChapter.get(String(chapter._id));
+      if (chapterProgress?.status !== 'completed') {
+        missingFinal.push(String(chapter._id));
+        continue;
+      }
+      const chapterEvaluation = evaluateChapterCompletion(chapter, chapterProgress);
+      if (!chapterEvaluation.complete) missingFinal.push(...chapterEvaluation.missing);
+    }
+    if (missingFinal.length) {
+      return res.status(400).json({
+        error: 'CHAPTER_INCOMPLETE',
+        message: 'A few required moments in the journey still need to be completed.',
+        missing: [...new Set(missingFinal)]
+      });
+    }
+  }
+  await ChapterProgress.findOneAndUpdate(
+    { journey: session.journey, chapter: stage._id, recipient: req.user.id },
+    { $set: { status: 'completed', completedAt: now, lastSavedAt: now } },
+    { upsert: true, setDefaultsOnInsert: true }
+  );
+  const existingJourneyProgress = await JourneyProgress.findOne({ journey: session.journey, recipient: req.user.id });
+  const completedChapterIds = [...new Set([...(existingJourneyProgress?.completedChapterIds || []).map(String), String(stage._id)])];
+  const journeyComplete = nextChapterId === null && chapters.length > 0 && completedChapterIds.length >= chapters.length;
+  await JourneyProgress.findOneAndUpdate(
+    { journey: session.journey, recipient: req.user.id },
+    { $set: {
+      status: journeyComplete ? 'completed' : 'in_progress',
+      currentChapterId: nextChapterId || stage._id,
+      currentBlockId: nextChapterId ? null : stage.experience?.blocks?.[0]?.id || null,
+      completedChapterIds,
+      progressPercentage: chapters.length ? Math.round(completedChapterIds.length / chapters.length * 100) : 100,
+      lastVisitedAt: now,
+      ...(journeyComplete ? { completedAt: now } : {})
+    } },
+    { upsert: true, setDefaultsOnInsert: true }
+  );
+  let celebration = null;
+  if (journeyComplete) {
+    const journey = await Journey.findById(session.journey);
+    const finalChapterProgressRows = await ChapterProgress.find({
+      journey: session.journey,
+      recipient: req.user.id
+    }).sort({ completedAt: 1 }).lean();
+    const chapterMap = new Map(chapters.map(chapter => [String(chapter._id), chapter]));
+    const recapRows = finalChapterProgressRows
+      .filter(row => chapterMap.has(String(row.chapter)))
+      .map(row => {
+        const chapter = chapterMap.get(String(row.chapter));
+        return {
+          chapterId: String(row.chapter),
+          title: chapter.title,
+          completedAt: row.completedAt || null,
+          rating: formatRating(row)
+        };
+      });
+    const finalJourneyProgress = await JourneyProgress.findOne({ journey: session.journey, recipient: req.user.id });
+    const avg = averageRating(finalChapterProgressRows);
+    await JourneyProgress.updateOne(
+      { journey: session.journey, recipient: req.user.id },
+      { $set: { averageRating: avg } }
+    );
+    if (journey.completionExperience?.mediaAssetId) {
+      const media = await MediaAsset.findById(journey.completionExperience.mediaAssetId);
+      if (media) journey.completionExperience.mediaUrl = createPrivateMediaUrl(media, { attachment: false }).url;
+    }
+    if (journey.completionExperience?.certificateAssetId) {
+      const certificate = await MediaAsset.findById(journey.completionExperience.certificateAssetId);
+      if (certificate) journey.completionExperience.certificateUrl = createPrivateMediaUrl(certificate, { attachment: true }).url;
+    }
+    celebration = buildCelebration(journey, finalJourneyProgress, recapRows);
+
+    const adminJourney = await Journey.findById(session.journey).select('title admin');
+    await createNotification({
+      user: adminJourney.admin,
+      title: 'Arisha completed a journey',
+      message: `${adminJourney.title} is complete ❤️`,
+      type: 'journey_completed',
+      relatedRecordId: adminJourney._id,
+      relatedUser: req.user.id,
+      journey: adminJourney._id,
+      path: '/admin',
+      section: 'journeys',
+      query: { journeyId: adminJourney._id, recipientId: req.user.id }
+    });
+    await createNotification({
+      user: req.user.id,
+      title: 'Journey completed — open your celebration',
+      message: 'Every little moment is now safely kept.',
+      type: 'journey_completed',
+      relatedRecordId: adminJourney._id,
+      journey: adminJourney._id,
+      path: '/recipient',
+      section: 'journey-progress',
+      query: { journeyId: adminJourney._id }
+    });
+  }
+  res.json({
+    chapterComplete: true,
+    journeyComplete,
+    nextChapterId,
+    ...(journeyComplete && celebration ? { completedAt: celebration.recap.completedAt, celebration } : {})
+  });
+});
+
+app.get('/api/recipient/journeys/:journeyId/celebration', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Journey celebration requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const session = await JourneySession.findOne({
+    recipient: req.user.id,
+    journey: req.params.journeyId,
+    verifiedAt: { $exists: true }
+  });
+  if (!session) return res.status(403).json({ error: 'JOURNEY_NOT_ASSIGNED', message: 'This journey is not assigned to your account.' });
+  const journey = await Journey.findById(req.params.journeyId);
+  if (!journey || !isPublishedJourney(journey)) return res.status(403).json({ error: 'JOURNEY_UNAVAILABLE', message: 'This journey is not available.' });
+  const progress = await JourneyProgress.findOne({ journey: journey._id, recipient: req.user.id });
+  if (!progress || progress.status !== 'completed') {
+    return res.status(403).json({ error: 'JOURNEY_INCOMPLETE', message: 'Finish every little chapter before opening the celebration.' });
+  }
+  const stages = await Stage.find({ journey: journey._id, status: { $ne: 'draft' } }).sort({ number: 1 }).select('_id title');
+  const rows = await ChapterProgress.find({ journey: journey._id, recipient: req.user.id }).sort({ completedAt: 1 }).lean();
+  const stageMap = new Map(stages.map(stage => [String(stage._id), stage]));
+  const chapters = rows
+    .filter(row => stageMap.has(String(row.chapter)))
+    .map(row => ({
+      chapterId: String(row.chapter),
+      title: stageMap.get(String(row.chapter)).title,
+      completedAt: row.completedAt || null,
+      rating: formatRating(row)
+    }));
+  if (journey.completionExperience?.mediaAssetId) {
+    const media = await MediaAsset.findById(journey.completionExperience.mediaAssetId);
+    if (media) journey.completionExperience.mediaUrl = createPrivateMediaUrl(media, { attachment: false }).url;
+  }
+  if (journey.completionExperience?.certificateAssetId) {
+    const certificate = await MediaAsset.findById(journey.completionExperience.certificateAssetId);
+    if (certificate) journey.completionExperience.certificateUrl = createPrivateMediaUrl(certificate, { attachment: true }).url;
+  }
+  res.json(buildCelebration(journey, progress, chapters));
+});
+
+app.post('/api/recipient/journeys/:journeyId/revisit', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Journey revisit requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const session = await JourneySession.findOne({
+    recipient: req.user.id,
+    journey: req.params.journeyId,
+    verifiedAt: { $exists: true }
+  });
+  if (!session) return res.status(403).json({ error: 'JOURNEY_NOT_ASSIGNED', message: 'This journey is not assigned to your account.' });
+  const journey = await Journey.findById(req.params.journeyId);
+  if (!journey || !isPublishedJourney(journey)) return res.status(403).json({ error: 'JOURNEY_UNAVAILABLE', message: 'This journey is not available.' });
+  if (journey.completionExperience?.allowRevisit === false) {
+    return res.status(403).json({ error: 'REVISIT_DISABLED', message: 'This journey is kept as a completed memory.' });
+  }
+  const progress = await JourneyProgress.findOne({ journey: journey._id, recipient: req.user.id });
+  if (!progress || progress.status !== 'completed') {
+    return res.status(403).json({ error: 'JOURNEY_INCOMPLETE', message: 'Complete the journey before revisiting it.' });
+  }
+  await JourneyProgress.updateOne(
+    { journey: journey._id, recipient: req.user.id },
+    { $set: { revisitMode: true } }
+  );
+  const chapters = await Stage.find({ journey: journey._id, status: { $ne: 'draft' } }).sort({ number: 1 }).select('_id');
+  res.json({ readOnly: true, chapterIds: chapters.map(chapter => String(chapter._id)) });
+});
+
+app.post('/api/recipient/journeys/:journeyId/resume', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Journey resume requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const session = await JourneySession.findOne({
+    recipient: req.user.id,
+    journey: req.params.journeyId,
+    verifiedAt: { $exists: true }
+  });
+  if (!session) return res.status(403).json({ error: 'JOURNEY_NOT_ASSIGNED', message: 'This journey is not assigned to your account.' });
+  await JourneyProgress.updateOne(
+    { journey: req.params.journeyId, recipient: req.user.id },
+    { $set: { revisitMode: false } }
+  );
+  const chapters = await Stage.find({ journey: req.params.journeyId, status: { $ne: 'draft' } }).sort({ number: 1 }).select('_id');
+  res.json({ readOnly: false, chapterIds: chapters.map(chapter => String(chapter._id)) });
+});
+
+app.post('/api/recipient/journeys/:journeyId/progress', auth('recipient'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Journey progress requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const session = await JourneySession.findOne({
+    recipient: req.user.id,
+    journey: req.params.journeyId,
+    verifiedAt: { $exists: true }
+  });
+  if (!session) return res.status(403).json({ message: 'You are not authorized to access this journey' });
+  const journey = await Journey.findById(req.params.journeyId);
+  if (!journey || !isJourneyPublished(journey)) return res.status(403).json({ message: 'This journey is not currently available' });
+
+  const body = req.body || {};
+  const currentChapterId = validObjectId(body.currentChapterId) ? body.currentChapterId : undefined;
+  const completedIds = Array.isArray(body.completedChapterIds)
+    ? body.completedChapterIds.filter(validObjectId)
+    : undefined;
+  const now = new Date();
+  const progress = await JourneyProgress.findOneAndUpdate(
+    { journey: journey._id, recipient: req.user.id },
+    {
+      $set: {
+        status: body.status === 'completed' ? 'completed' : body.status === 'not_started' ? 'not_started' : 'in_progress',
+        ...(currentChapterId ? { currentChapterId } : {}),
+        currentBlockId: typeof body.currentBlockId === 'string' ? body.currentBlockId : undefined,
+        ...(completedIds ? { completedChapterIds: completedIds } : {}),
+        progressPercentage: Math.max(0, Math.min(100, Number(body.progressPercentage) || 0)),
+        startedAt: body.status === 'not_started' ? undefined : now,
+        lastVisitedAt: now,
+        ...(body.status === 'completed' ? { completedAt: now } : {})
+      },
+      $setOnInsert: { journey: journey._id, recipient: req.user.id }
+    },
+    { upsert: true, returnDocument: 'after', runValidators: true }
+  );
+
+  if (validObjectId(body.chapterId)) {
+    await ChapterProgress.findOneAndUpdate(
+      { journey: journey._id, chapter: body.chapterId, recipient: req.user.id },
+      {
+        $set: {
+          status: body.chapterStatus || 'in_progress',
+          currentBlockId: typeof body.currentBlockId === 'string' ? body.currentBlockId : undefined,
+          ...(Array.isArray(body.completedBlockIds) ? { completedBlockIds: body.completedBlockIds.filter(item => typeof item === 'string') } : {}),
+          ...(body.answers !== undefined ? { answers: body.answers } : {}),
+          ...(body.draftResponses !== undefined ? { draftResponses: body.draftResponses } : {}),
+          ...(Array.isArray(body.uploadReferences) ? { uploadReferences: body.uploadReferences } : {}),
+          ...(body.rating !== undefined ? { rating: body.rating } : {}),
+          ...(typeof body.feedback === 'string' ? { feedback: body.feedback } : {}),
+          startedAt: body.chapterStatus === 'in_progress' ? now : undefined,
+          ...(body.chapterStatus === 'completed' ? { completedAt: now } : {})
+        }
+      },
+      { upsert: true, returnDocument: 'after', runValidators: true }
+    );
+  }
+  res.json({ progress });
+});
+
 app.get('/api/recipient/journey', auth('recipient'), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.json({ journey: demo.journey, stages: demo.stages });
-  const session = await JourneySession.findOne({ recipient: req.user.id, verifiedAt: { $exists: true } }).sort({ verifiedAt: -1 });
+  const sessionQuery = {
+    recipient: req.user.id,
+    verifiedAt: { $exists: true }
+  };
+  if (validObjectId(req.query.journeyId)) sessionQuery.journey = req.query.journeyId;
+  const session = await JourneySession.findOne(sessionQuery).sort({ verifiedAt: -1 });
   if (!session) return res.status(404).json({ message: 'No verified journey is associated with this recipient account' });
   const [journey, stages, finalFilm, giftHunt] = await Promise.all([
-    Journey.findById(session.journey).select('title recipientName status settings').populate('settings.welcomeMedia'),
+    Journey.findById(session.journey).select('title subtitle description coverImage coverMedia recipientName status publicationStatus settings theme completionExperience').populate('settings.welcomeMedia').populate('coverMedia'),
     Stage.find({ journey: session.journey }).sort({ number: 1 }).select('-quiz.questions.answer').populate('instructionMedia').populate('coverMedia').populate('flyerMedia').populate('letter.imageMedia'),
     FinalFilm.findOne({ journey: session.journey }).select('publishedAt renderedAsset.mediaAsset'),
     GiftHunt.findOne({ journey: session.journey }).select('status finalReveal.target')
   ]);
   if (!journey) return res.status(404).json({ message: 'Journey not found' });
-  if (journey.status !== 'active') return res.status(403).json({ message: 'This journey is currently unavailable' });
+  if (!isJourneyPublished(journey)) return res.status(403).json({ message: 'This journey is currently unavailable' });
   const stageMedia = stages
     .filter(stage => !['locked', 'draft'].includes(stage.status))
     .flatMap(stage => [stage.instructionMedia, stage.coverMedia, stage.flyerMedia, stage.letter?.imageMedia]);
@@ -2120,6 +3248,10 @@ app.get('/api/recipient/journey', auth('recipient'), async (req, res) => {
   if (journeyData.settings?.welcomeMedia) {
     journeyData.settings.welcomeVideoUrl = getDeliveryUrl(journeyData.settings.welcomeMedia);
     delete journeyData.settings.welcomeMedia;
+  }
+  if (journeyData.coverMedia) {
+    journeyData.coverImageUrl = getDeliveryUrl(journeyData.coverMedia);
+    delete journeyData.coverMedia;
   }
   journeyData.giftHuntStatus = giftHunt?.status || null;
   const decoratedStages = await Promise.all(stages.map(async stage => {
@@ -2255,10 +3387,9 @@ app.get('/api/recipient/quizzes/:stageId', auth('recipient'), async (req, res) =
 
 app.post('/api/recipient/stages/:stageId/submit', auth('recipient'), async (req, res) => {
   if (!process.env.MONGODB_URI) return res.json({ status: 'submitted', stageId: req.params.stageId, media: req.body.media || [] });
-  const session = await JourneySession.findOne({ recipient: req.user.id, verifiedAt: { $exists: true } }).sort({ verifiedAt: -1 });
-  if (!session) return res.status(403).json({ message: 'Verified journey access is required' });
-  const stage = await Stage.findOne({ _id: req.params.stageId, journey: session.journey, status: 'active' });
-  if (!stage) return res.status(403).json({ message: 'This stage is not currently available' });
+  const access = await getRecipientStage(req.user.id, req.params.stageId, true);
+  if (access.error) return res.status(403).json({ message: access.error });
+  const { stage, session } = access;
   const stageRules = stage.completionRules || {};
   const requireLetterRead = stageRules.requireLetterRead ?? Boolean(stage.letter?.paragraphs?.length);
   if (requireLetterRead) {
@@ -3211,16 +4342,24 @@ app.post('/api/admin/stages/reorder', auth('admin'), async (req, res) => {
   res.json({ reordered: stageIds.length });
 });
 
-app.post('/api/admin/qr/:id/revoke', auth('admin'), async (req, res) => {
-  if (!process.env.MONGODB_URI) return res.json({ revoked: true });
+async function cancelQrInvitation(req, res, legacy = false) {
+  if (!process.env.MONGODB_URI) return res.json({ cancelled: true, ...(legacy ? { revoked: true } : {}) });
+  if (!validObjectId(req.params.id)) return res.status(400).json({ message: 'Invitation ID is invalid' });
   const invitation = await QRInvitation.findById(req.params.id);
   if (!invitation) return res.status(404).json({ message: 'Invitation not found' });
   const journey = await Journey.findOne({ _id: invitation.journey, admin: req.user.id });
-  if (!journey) return res.status(403).json({ message: 'Not authorized to revoke this invitation' });
-  invitation.revokedAt = new Date();
+  if (!journey) return res.status(403).json({ message: 'Not authorized to cancel this invitation' });
+  const state = getInvitationStatus(invitation);
+  if (state === 'used') return res.status(409).json({ message: 'This invitation has already been scanned and claimed.' });
+  if (state === 'cancelled') return res.json({ cancelled: true, ...(legacy ? { revoked: true } : {}), status: 'cancelled' });
+  invitation.status = 'cancelled';
+  invitation.revokedAt = invitation.revokedAt || new Date();
   await invitation.save();
-  res.json({ revoked: true });
-});
+  res.json({ cancelled: true, ...(legacy ? { revoked: true } : {}), status: 'cancelled' });
+}
+
+app.patch('/api/admin/invitations/:id/cancel', auth('admin'), (req, res) => cancelQrInvitation(req, res));
+app.post('/api/admin/qr/:id/revoke', auth('admin'), (req, res) => cancelQrInvitation(req, res, true));
 
 app.get('/api/admin/journeys/:journeyId/export', auth('admin'), async (req, res) => {
   const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id }).lean();

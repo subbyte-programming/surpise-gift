@@ -19,13 +19,26 @@ const experienceBlockSchema = new Schema({
   id: { type: String, required: true },
   type: {
     type: String,
-    enum: ['letter', 'quiz', 'memory', 'image_gallery', 'video_reveal', 'audio_message', 'secret_message', 'countdown', 'riddle', 'personal_wish', 'family_message', 'timeline', 'hidden_envelope', 'surprise_reveal', 'content', 'celebration'],
+    enum: [
+      'welcome_screen', 'cinematic_intro', 'romantic_letter', 'story_timeline',
+      'photo_gallery', 'video_message', 'memory_cards', 'interactive_quiz',
+      'question_answer', 'family_messages', 'family_photo_upload',
+      'personal_video_upload', 'secret_message', 'countdown', 'puzzle_challenge',
+      'gift_reveal', 'hidden_clue', 'interactive_map', 'audio_message',
+      'special_animation', 'chapter_rating', 'completion_screen',
+      'letter', 'quiz', 'memory', 'image_gallery', 'video_reveal',
+      'riddle', 'personal_wish', 'family_message', 'timeline',
+      'hidden_envelope', 'surprise_reveal', 'content', 'celebration'
+    ],
     required: true
   },
   title: String,
   body: String,
   enabled: Boolean,
-  optional: Boolean
+  optional: Boolean,
+  required: Boolean,
+  config: Schema.Types.Mixed,
+  ratingSettings: Schema.Types.Mixed
 }, { _id: false });
 
 const stageExperienceSchema = new Schema({
@@ -56,7 +69,11 @@ const completionRulesSchema = new Schema({
   requireQuizPassed: Boolean,
   requiredUploads: { type: Number, min: 0, max: 20 },
   minimumApprovedParticipants: { type: Number, min: 0 },
-  requireCreatorApproval: Boolean
+  requireCreatorApproval: Boolean,
+  requiredBlockIds: [{ type: String }],
+  ratingRequired: Boolean,
+  ratingPrompt: String,
+  ratingSettings: Schema.Types.Mixed
 }, { _id: false });
 
 const letterSchema = new Schema({
@@ -149,30 +166,107 @@ const stageTemplateSchema = new Schema({
 
 const journeySchema = new Schema({
   title: { type: String, required: true },
+  slug: { type: String, trim: true, lowercase: true },
+  subtitle: String,
+  description: String,
+  coverImage: String,
+  coverMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
+  theme: { type: Schema.Types.Mixed, default: {} },
+  publicationStatus: { type: String, enum: ['draft', 'published', 'unpublished', 'archived'], default: 'draft' },
+  recipientAssignments: [{ type: Schema.Types.ObjectId, ref: 'User' }],
+  journeyOrder: { type: Number, default: 0 },
   recipientName: { type: String, required: true },
   recipientEmail: String,
   admin: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-  status: { type: String, enum: ['draft', 'active', 'paused', 'completed'], default: 'draft' },
+  status: { type: String, enum: ['draft', 'active', 'paused', 'completed', 'unpublished', 'archived'], default: 'draft' },
   startDate: Date,
   completionDate: Date,
+  publishedAt: Date,
+  completionExperience: { type: Schema.Types.Mixed, default: {} },
+  contentVersion: { type: Number, default: 1 },
   settings: {
     welcomeVideo: String,
     welcomeMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
-    minimumParticipants: { type: Number, default: 4 }
+    minimumParticipants: { type: Number, default: 4 },
+    estimatedMinutes: { type: Number, min: 0, default: 0 }
   }
 }, { timestamps: true });
+journeySchema.index({ admin: 1, journeyOrder: 1, createdAt: -1 });
+journeySchema.index({ publicationStatus: 1, status: 1 });
+
+const journeyProgressSchema = new Schema({
+  journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
+  recipient: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  status: { type: String, enum: ['not_started', 'in_progress', 'completed'], default: 'not_started', required: true },
+  currentChapterId: { type: Schema.Types.ObjectId, ref: 'Stage' },
+  currentBlockId: String,
+  completedChapterIds: [{ type: Schema.Types.ObjectId, ref: 'Stage' }],
+  progressPercentage: { type: Number, min: 0, max: 100, default: 0 },
+  startedAt: Date,
+  lastVisitedAt: Date,
+  completedAt: Date,
+  averageRating: { type: Number, min: 0, max: 5, default: 0 },
+  revisitMode: { type: Boolean, default: false }
+}, { timestamps: true });
+journeyProgressSchema.index({ journey: 1, recipient: 1 }, { unique: true });
+
+const chapterProgressSchema = new Schema({
+  journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
+  chapter: { type: Schema.Types.ObjectId, ref: 'Stage', required: true },
+  recipient: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  status: { type: String, enum: ['locked', 'available', 'in_progress', 'completed'], default: 'available', required: true },
+  currentBlockId: String,
+  completedBlockIds: [String],
+  answers: Schema.Types.Mixed,
+  draftResponses: Schema.Types.Mixed,
+  uploadReferences: [{ type: Schema.Types.Mixed }],
+  uploadRefs: { type: Schema.Types.Mixed, default: {} },
+  lastSavedAt: Date,
+  approvalStatus: { type: String, enum: ['not_required', 'pending', 'approved', 'rejected'], default: 'not_required' },
+  rating: { type: Number, min: 1, max: 5 },
+  feedback: { type: String, maxlength: 2000 },
+  favoritePart: { type: String, maxlength: 200 },
+  emoji: { type: String, maxlength: 40 },
+  ratedAt: Date,
+  startedAt: Date,
+  completedAt: Date
+}, { timestamps: true });
+chapterProgressSchema.index({ journey: 1, chapter: 1, recipient: 1 }, { unique: true });
 
 const qrSchema = new Schema({
   journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
+  level: { type: String, enum: ['journey', 'chapter'], default: 'journey' },
+  chapterId: { type: Schema.Types.ObjectId, ref: 'Stage', default: null },
+  bypassSequentialUnlock: { type: Boolean, default: false },
   label: { type: String, trim: true, maxlength: 100 },
+  status: { type: String, enum: ['active', 'cancelled', 'used', 'expired', 'revoked'], default: 'active' },
   tokenHash: { type: String, required: true, unique: true },
+  tokenCiphertext: { type: String, select: false },
   verificationCodeHash: { type: String, required: true },
   expiresAt: Date,
+  maxScans: { type: Number, min: 1, default: null },
   revokedAt: Date,
   usedAt: Date,
   verifiedRecipient: { type: Schema.Types.ObjectId, ref: 'User' },
   scans: [{ at: Date, device: String }]
 }, { timestamps: true });
+qrSchema.index({ journey: 1, status: 1, level: 1 });
+
+const chapterUnlockExceptionSchema = new Schema({
+  recipientId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  journeyId: { type: Schema.Types.ObjectId, ref: 'Journey', required: true, index: true },
+  chapterId: { type: Schema.Types.ObjectId, ref: 'Stage', required: true, index: true },
+  invitationId: { type: Schema.Types.ObjectId, ref: 'QRInvitation', required: true },
+  reason: { type: String, enum: ['special_qr'], default: 'special_qr', required: true },
+  unlockedAt: { type: Date, default: Date.now, required: true },
+  expiresAt: { type: Date, required: true },
+  usedAt: Date
+}, { timestamps: true });
+chapterUnlockExceptionSchema.index(
+  { recipientId: 1, journeyId: 1, chapterId: 1, invitationId: 1 },
+  { unique: true }
+);
+chapterUnlockExceptionSchema.index({ journeyId: 1, unlockedAt: -1 });
 
 const submissionSchema = new Schema({
   journey: { type: Schema.Types.ObjectId, ref: 'Journey', required: true },
@@ -401,9 +495,12 @@ passwordResetMailJobSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, spar
 module.exports = {
   User: mongoose.models.User || mongoose.model('User', userSchema),
   Journey: mongoose.models.Journey || mongoose.model('Journey', journeySchema),
+  JourneyProgress: mongoose.models.JourneyProgress || mongoose.model('JourneyProgress', journeyProgressSchema),
+  ChapterProgress: mongoose.models.ChapterProgress || mongoose.model('ChapterProgress', chapterProgressSchema),
   Stage: mongoose.models.Stage || mongoose.model('Stage', stageSchema),
   StageTemplate: mongoose.models.StageTemplate || mongoose.model('StageTemplate', stageTemplateSchema),
   QRInvitation: mongoose.models.QRInvitation || mongoose.model('QRInvitation', qrSchema),
+  ChapterUnlockException: mongoose.models.ChapterUnlockException || mongoose.model('ChapterUnlockException', chapterUnlockExceptionSchema),
   Submission: mongoose.models.Submission || mongoose.model('Submission', submissionSchema),
   Notification: mongoose.models.Notification || mongoose.model('Notification', notificationSchema),
   HelpConversation: mongoose.models.HelpConversation || mongoose.model('HelpConversation', helpConversationSchema),

@@ -11,11 +11,47 @@ import Elias from './components/ui/elias-author-hero'
 import type { EliasBook, EliasLetter } from './components/ui/elias-author-hero'
 import StageStudio from './StageStudio'
 import type { StageDraft, StageStudioStage } from './StageStudio'
+import RecipientChapterPlayer from './RecipientChapterPlayer'
+import JourneyCompletionCelebration from './JourneyCompletionCelebration'
+import ReadOnlyJourneyView from './ReadOnlyJourneyView'
+import QrManager from './admin/QrManager'
+import JourneyDeliveryStatus from './admin/JourneyDeliveryStatus'
+import './admin/qr.css'
+import './admin/section-pages.css'
 
 type User = { id: string; name: string; email: string; role: 'admin' | 'recipient' }
 type Stage = StageStudioStage & { _id: string; number: number; title: string; status: string; letterProgress?: { markedRead?: boolean }; approvedParticipants?: number; latestAttempt?: { passed?: boolean; earnedMarks?: number; totalMarks?: number; reviewStatus?: string }; latestSubmission?: { status?: string } }
 type MediaAsset = { _id: string; title?: string; description?: string; tags?: string[]; secureUrl: string; resourceType: 'image' | 'video'; approvalStatus?: string; purpose?: string; durationSeconds?: number; createdAt?: string; downloadAllowed?: boolean; stage?: { _id?: string; number?: number; title?: string } }
 type UploadPurpose = 'memory' | 'instruction' | 'letter' | 'cover' | 'flyer' | 'welcome' | 'final-film' | 'help-attachment'
+
+const ADMIN_NAV_ITEMS = [
+  { number: '01', section: 'overview', label: 'Overview', path: '/admin/overview', description: 'A quick view of your journeys, chapters, delivery and media.' },
+  { number: '02', section: 'journeys', label: 'Journeys & stages', path: '/admin/journeys', description: 'Create journeys, manage chapters and control their order and publication.' },
+  { number: '03', section: 'letters-quizzes', label: 'Letters & quizzes', path: '/admin/letters-quizzes', description: 'Open a chapter editor to update its private letter, quiz and content.' },
+  { number: '04', section: 'qr', label: 'QR & Invitations', path: '/admin/qr', description: 'Generate and manage private journey and chapter invitations.' },
+  { number: '05', section: 'delivery', label: 'Delivery status', path: '/admin/delivery', description: 'Review publishing, invitation and recipient verification status.' },
+  { number: '06', section: 'recipients', label: 'Recipients', path: '/admin/recipients', description: 'Review verified recipient access for your journeys.' },
+  { number: '07', section: 'participants', label: 'Family memories', path: '/admin/family-memories', description: 'Review consented family memories and participant submissions.' },
+  { number: '08', section: 'media-gallery', label: 'Media gallery', path: '/admin/media-gallery', description: 'Browse private journey photos and videos.' },
+  { number: '09', section: 'submissions', label: 'Submission reviews', path: '/admin/submissions', description: 'Review chapter submissions and short-answer quiz responses.' },
+  { number: '10', section: 'final-film', label: 'Final memory studio', path: '/admin/final-film', description: 'Compose the final memory timeline from approved media.' },
+  { number: '11', section: 'gift-map', label: 'The Secret Gift Map', path: '/admin/gift-map', description: 'Plan private gifts, clues and recipient discoveries.' },
+  { number: '12', section: 'settings', label: 'Settings', path: '/admin/settings', description: 'Manage the selected journey and its recipient settings.' },
+  { number: '13', section: 'preview', label: 'Surprise Experience', path: '/admin/preview', description: 'Preview the recipient experience without recording progress.' },
+  { number: '14', section: 'notifications', label: 'Notifications', path: '/admin/notifications', description: 'Review updates and open their related journey records.' },
+  { number: '15', section: 'help-requests', label: 'Help requests', path: '/admin/help-requests', description: 'Read and respond to private recipient conversations.' }
+] as const
+
+const ADMIN_SECTION_BY_PATH = new Map<string, string>(ADMIN_NAV_ITEMS.map(item => [item.path, item.section] as const))
+const ADMIN_DASHBOARD_SECTIONS = new Set([
+  'overview', 'journeys', 'letters-quizzes', 'recipients', 'participants',
+  'media-gallery', 'submissions', 'final-film', 'gift-map', 'settings', 'help-requests'
+])
+
+export function isChapterUnlocked(completedChapterIds: string[], chapterOrder: number) {
+  if (chapterOrder <= 0) return true
+  return completedChapterIds.length >= chapterOrder
+}
 
 function setSession(user: User) {
   localStorage.removeItem('sj_token')
@@ -245,7 +281,18 @@ function Login() {
       const { data } = await api.post('/auth/login', { email: email.trim(), password })
       setSession(data.user)
       navigate(data.user.role === 'admin' ? '/admin' : '/recipient')
-    } catch (error: any) { setError(error.response?.data?.message || 'Unable to sign in') }
+    } catch (error: any) {
+      if (error.response?.status === 429) {
+        const retryAfter = error.response.headers?.['retry-after']
+        setError(retryAfter
+          ? `Too many sign-in requests. Please wait ${retryAfter} seconds and try again.`
+          : 'Too many sign-in requests. Please wait a few minutes before trying again.')
+      } else if (!error.response) {
+        setError('The sign-in service could not be reached. Check the backend connection and try again.')
+      } else {
+        setError(error.response.data?.message || 'Unable to sign in')
+      }
+    }
     finally { setSubmitting(false) }
   }
   return (
@@ -368,7 +415,8 @@ function Invite() {
   const [step, setStep] = useState<'scan' | 'verify' | 'opened'>('scan')
   const [scanError, setScanError] = useState('')
   const [verificationError, setVerificationError] = useState('')
-  const [invitation, setInvitation] = useState<{ journeyTitle?: string; recipientName?: string } | null>(null)
+  const [invitation, setInvitation] = useState<{ journeyTitle?: string; recipientName?: string; level?: 'journey' | 'chapter'; chapterId?: string | null; chapterTitle?: string | null } | null>(null)
+  const [recipientDestination, setRecipientDestination] = useState('/recipient')
   const [scanComplete, setScanComplete] = useState(token === 'demo')
   const navigate = useNavigate()
   useEffect(() => {
@@ -390,6 +438,7 @@ function Invite() {
     try {
       const { data } = await api.post(`/invitations/${token || 'demo'}/verify`, { email, invitationCode, password: recipientPassword })
       setSession(data.user)
+      setRecipientDestination(data.redirectTo || '/recipient')
       setStep('opened')
     } catch (error: any) {
       setVerificationError(operationFailure(error, 'Invitation verification', 'Check the email and private code, then correct them before retrying.'))
@@ -397,7 +446,7 @@ function Invite() {
   }
   if (step === 'opened') return (
     <main className="invite-page"><motion.div className="envelope" initial={{ scale: 0.8, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}>
-      <div className="wax"><Sparkles size={22} /></div><p>FOR</p><h1>{email}</h1><button className="gold-button" onClick={() => navigate('/recipient')}>Open the Journey <ArrowRight size={18} /></button>
+      <div className="wax"><Sparkles size={22} /></div><p>FOR</p><h1>{email}</h1>{invitation?.level === 'chapter' && invitation.chapterTitle && <p>Your surprise chapter: {invitation.chapterTitle}</p>}<button className="gold-button" onClick={() => navigate(recipientDestination)}>Open the Journey <ArrowRight size={18} /></button>
     </motion.div></main>
   )
   return (
@@ -423,16 +472,10 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
   const [notificationError, setNotificationError] = useState('')
   const [logoutError, setLogoutError] = useState('')
   const [profileOpen, setProfileOpen] = useState(false)
-  const [activeSection, setActiveSection] = useState(() => window.location.hash.slice(1) || 'overview')
   const location = useLocation()
   const navigate = useNavigate()
-  function navigateSection(event: React.MouseEvent<HTMLAnchorElement>, section: string) {
-    setActiveSection(section)
-    setMenu(false)
-    setProfileOpen(false)
-    setNotificationsOpen(false)
-    scrollToHash(event, section)
-  }
+  const activeSection = ADMIN_SECTION_BY_PATH.get(location.pathname)
+    || (location.pathname === '/admin' ? location.hash.slice(1) || 'overview' : '')
   async function loadNotifications() {
     try {
       const { data } = await api.get('/notifications')
@@ -448,10 +491,6 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
     const timer = window.setInterval(loadNotifications, 30000)
     return () => window.clearInterval(timer)
   }, [])
-  useEffect(() => {
-    const section = new URLSearchParams(location.search).get('section') || location.hash.slice(1)
-    if (section) setActiveSection(section)
-  }, [location.hash, location.search])
   useEffect(() => {
     if (!menu) return
     const previousOverflow = document.body.style.overflow
@@ -491,20 +530,12 @@ function Shell({ children, user }: { children: React.ReactNode; user: User }) {
       <button className="sidebar-close-button" type="button" aria-label="Close side menu" onClick={() => setMenu(false)}><X size={20} /></button>
       <Brand compact onClick={() => setMenu(false)} />
       <nav>{user.role === 'admin' ? <>
-        <a className={activeSection === 'overview' ? 'active' : ''} href="#overview" onClick={event => navigateSection(event, 'overview')}><span>01</span> Overview</a>
-        <a className={activeSection === 'journeys' ? 'active' : ''} href="#journeys" onClick={event => navigateSection(event, 'journeys')}><span>02</span> Journeys &amp; stages</a>
-        <a className={activeSection === 'letters-quizzes' ? 'active' : ''} href="#letters-quizzes" onClick={event => navigateSection(event, 'letters-quizzes')}><span>03</span> Letters &amp; quizzes</a>
-        <a className={activeSection === 'qr' ? 'active' : ''} href="#qr" onClick={event => navigateSection(event, 'qr')}><span>04</span> QR invitations</a>
-        <a className={activeSection === 'recipients' ? 'active' : ''} href="#recipients" onClick={event => navigateSection(event, 'recipients')}><span>05</span> Recipients</a>
-        <a className={activeSection === 'participants' ? 'active' : ''} href="#participants" onClick={event => navigateSection(event, 'participants')}><span>06</span> Family memories</a>
-        <a className={activeSection === 'media-gallery' ? 'active' : ''} href="#media-gallery" onClick={event => navigateSection(event, 'media-gallery')}><span>07</span> Media gallery</a>
-        <a className={activeSection === 'submissions' ? 'active' : ''} href="#submissions" onClick={event => navigateSection(event, 'submissions')}><span>08</span> Submission reviews</a>
-        <a className={activeSection === 'final-film' ? 'active' : ''} href="#final-film" onClick={event => navigateSection(event, 'final-film')}><span>09</span> Final memory studio</a>
-        <a className={activeSection === 'gift-map' ? 'active' : ''} href="#gift-map" onClick={event => navigateSection(event, 'gift-map')}><span>10</span> The Secret Gift Map</a>
-        <a className={activeSection === 'settings' ? 'active' : ''} href="#settings" onClick={event => navigateSection(event, 'settings')}><span>11</span> Settings</a>
-        <Link className={window.location.pathname === '/admin/preview' ? 'active' : ''} to="/admin/preview" onClick={() => setMenu(false)}><span>12</span> Surprise Experience</Link>
-        <button className={`sidebar-nav-button ${notificationsOpen ? 'active' : ''}`} aria-expanded={notificationsOpen} aria-controls="notification-popover" onClick={() => { setMenu(false); setProfileOpen(false); setNotificationsOpen(true); void loadNotifications() }}><span>13</span> Notifications{unreadCount > 0 && <b className="notification-count">{unreadCount > 99 ? '99+' : unreadCount}</b>}</button>
-        <a className={activeSection === 'help-requests' ? 'active' : ''} href="#help-requests" onClick={event => navigateSection(event, 'help-requests')}><span>14</span> Help requests</a>
+        {ADMIN_NAV_ITEMS.map(item => <Link
+          className={`${activeSection === item.section ? 'active ' : ''}${item.section === 'notifications' ? 'sidebar-nav-button' : ''}`}
+          to={item.path}
+          key={item.section}
+          onClick={() => { setMenu(false); setProfileOpen(false); setNotificationsOpen(false) }}
+        ><span>{item.number}</span> {item.label}{item.section === 'notifications' && unreadCount > 0 && <b className="notification-count">{unreadCount > 99 ? '99+' : unreadCount}</b>}</Link>)}
       </> : <>
         <Link to="/recipient" onClick={() => setMenu(false)}><span>01</span> My Journey</Link><a href="#journey-progress" onClick={event => { setMenu(false); scrollToHash(event, 'journey-progress') }}><span>02</span> Chapters</a><a href="#gift-hunt" onClick={event => { setMenu(false); scrollToHash(event, 'gift-hunt') }}><span>03</span> Gift Hunt</a><a href="#gallery" onClick={event => { setMenu(false); scrollToHash(event, 'gallery') }}><span>04</span> Memories</a><Link to="/recipient#help-request" onClick={() => setMenu(false)}><span>05</span> I Need a Little Help</Link>
       </>}</nav>
@@ -936,6 +967,8 @@ function createInvitationCardSvg({ recipientName, headline, message, printedDate
 function Admin() {
   const location = useLocation()
   const navigate = useNavigate()
+  const focusedRoute = ADMIN_NAV_ITEMS.find(item => item.path === location.pathname)
+  const focusedSection = focusedRoute && ADMIN_DASHBOARD_SECTIONS.has(focusedRoute.section) ? focusedRoute.section : undefined
   const requestedJourneyId = new URLSearchParams(location.search).get('journeyId') || ''
   const [data, setData] = useState<any>(null)
   const [selectedJourneyId, setSelectedJourneyId] = useState(() => /^[a-f\d]{24}$/i.test(requestedJourneyId) ? requestedJourneyId : '')
@@ -961,6 +994,7 @@ function Admin() {
   const [participantEntries, setParticipantEntries] = useState<any[]>([])
   const [quizAttempts, setQuizAttempts] = useState<any[]>([])
   const [invitations, setInvitations] = useState<any[]>([])
+  const [deliveryJourneys, setDeliveryJourneys] = useState<any[]>([])
   const [recipients, setRecipients] = useState<any[]>([])
   const [media, setMedia] = useState<MediaAsset[]>([])
   const [adminMediaQuery, setAdminMediaQuery] = useState('')
@@ -992,15 +1026,16 @@ function Admin() {
         && /^[a-f\d]{24}$/i.test(notificationParams.get('recordId') || '')
         ? notificationParams.get('recordId')
         : ''
-      const [submissionResponse, participantResponse, quizResponse, qrResponse, filmResponse, recipientResponse, mediaResponse, helpResponse] = await Promise.all([
+      const [submissionResponse, participantResponse, quizResponse, qrResponse, filmResponse, recipientResponse, mediaResponse, helpResponse, deliveryResponse] = await Promise.all([
         api.get('/admin/submissions'), api.get('/admin/participants'), api.get('/admin/quiz-attempts', targetQuizId ? { params: { recordId: targetQuizId } } : undefined),
         api.get('/admin/qr'), api.get(`/admin/final-film/${response.data.journey._id}`),
-        api.get('/admin/recipients'), api.get('/admin/media'), api.get('/admin/help')
+        api.get('/admin/recipients'), api.get('/admin/media'), api.get('/admin/help'), api.get('/admin/delivery-status')
       ])
       setSubmissions(submissionResponse.data.submissions || [])
       setParticipantEntries(participantResponse.data.participants || [])
       setQuizAttempts(quizResponse.data.attempts || [])
       setInvitations(qrResponse.data.invitations || [])
+      setDeliveryJourneys(deliveryResponse.data.journeys || [])
       setRecipients(recipientResponse.data.recipients || [])
       setMedia(mediaResponse.data.media || [])
       setHelpConversations(helpResponse.data.conversations || [])
@@ -1017,7 +1052,7 @@ function Admin() {
       setFinalVideoAsset(filmResponse.data.renderedMedia || null)
       setDashboardLoaded(true)
     } else {
-      setSubmissions([]); setParticipantEntries([]); setQuizAttempts([]); setInvitations([]); setRecipients([]); setMedia([]); setHelpConversations([]); setApprovedMedia([]); setSavedFilm(null); setFilmIds([]); setFinalVideoAsset(null)
+      setSubmissions([]); setParticipantEntries([]); setQuizAttempts([]); setInvitations([]); setDeliveryJourneys([]); setRecipients([]); setMedia([]); setHelpConversations([]); setApprovedMedia([]); setSavedFilm(null); setFilmIds([]); setFinalVideoAsset(null)
       setDashboardLoaded(true)
     }
   }, [location.search, requestedJourneyId, selectedJourneyId])
@@ -1375,10 +1410,10 @@ function Admin() {
     try { await api.post(`/admin/quiz-attempts/${id}/review`, { status, reason }); setMessage(`Short answer ${status}.`); await refresh() }
     catch (error: any) { setMessage(error.response?.data?.message || 'Could not review quiz answer') }
   }
-  async function revokeInvitation(id: string) {
-    if (!window.confirm('Revoke this invitation? Existing invitation links will stop working.')) return
-    try { await api.post(`/admin/qr/${id}/revoke`); await refresh() }
-    catch (error: any) { setMessage(error.response?.data?.message || 'Could not revoke invitation') }
+  async function cancelInvitation(id: string) {
+    if (!window.confirm('Cancel this QR code? Arisha will no longer be able to use it. You can generate a new one anytime.')) return
+    try { await api.patch(`/admin/invitations/${id}/cancel`); await refresh() }
+    catch (error: any) { setMessage(error.response?.data?.message || 'Could not cancel invitation') }
   }
   function toggleFilmAsset(asset: MediaAsset, selected: boolean) {
     setFilmIds(current => selected ? [...current, asset._id] : current.filter(id => id !== asset._id))
@@ -1504,6 +1539,7 @@ function Admin() {
     videos: 0, participants: 0, completedStages: 0, progress: 0
   }
   const selectedId = String(data?.journey?._id || '')
+  const selectedDelivery = deliveryJourneys.find((journey: any) => String(journey._id) === selectedId)
   const belongsToSelectedJourney = (item: any) => String(item.journey?._id || item.journey || '') === selectedId
   const currentSubmissions = submissions.filter(belongsToSelectedJourney)
   const currentParticipants = participantEntries.filter(belongsToSelectedJourney)
@@ -1518,7 +1554,7 @@ function Admin() {
     return matchesText && matchesFilter
   }), [currentMedia, adminMediaQuery, adminMediaFilter])
   const hasPublishedStage = Boolean(data?.stages?.some((stage: Stage) => stage.status === 'active'))
-  const hasLiveInvitation = currentInvitations.some((invitation: any) => !invitation.revokedAt && !invitation.usedAt && (!invitation.expiresAt || new Date(invitation.expiresAt) > new Date()))
+  const hasLiveInvitation = currentInvitations.some((invitation: any) => !invitation.revokedAt && !['cancelled', 'revoked', 'used', 'expired'].includes(invitation.status) && !invitation.usedAt && (!invitation.expiresAt || new Date(invitation.expiresAt) > new Date()))
   const invitationScanCount = currentInvitations.reduce((total: number, invitation: any) => total + (invitation.scans?.length || 0), 0)
   const qrWorkflowSteps = [
     { title: 'Step 1 — Activate Journey', status: data?.journey?.status === 'active' ? 'Complete' : 'Needs action', detail: data?.journey?.status === 'active' ? 'Journey is active.' : 'Activate the journey before inviting a recipient.' },
@@ -1530,7 +1566,12 @@ function Admin() {
   const unavailableSectionMessage = data
     ? 'Create a journey from Overview to unlock this section.'
     : message ? 'The dashboard could not load this section. Check the message above and retry.' : 'Your admin workspace is loading.'
-  return <>
+  return <div className="admin-dashboard" data-admin-focus={focusedSection}>
+    {focusedRoute && focusedSection !== 'overview' && <header className="admin-section-route-heading">
+      <span className="eyebrow">YOUR PRIVATE CREATOR STUDIO</span>
+      <h1>{focusedRoute.label}</h1>
+      <p>{focusedRoute.description}</p>
+    </header>}
     <div className="page-heading" id="overview"><div><span className="eyebrow">YOUR PRIVATE CREATOR STUDIO</span><h1>Good evening, {getSession()?.name?.split(' ')[0] || 'Creator'}.</h1></div><div className="heading-actions">
       {data?.journeys?.length > 1 && <label className="journey-selector">Journey<select aria-label="Select journey" value={selectedJourneyId || data.journey?._id || ''} onChange={event => { setSelectedJourneyId(event.target.value); navigate('/admin') }}>{data.journeys.map((journey: any) => <option key={journey._id} value={journey._id}>{journey.title} · {journey.status}</option>)}</select></label>}
       {data?.journey && <button className="small-button" onClick={() => setJourneyStatus(data.journey.status === 'active' ? 'paused' : 'active')}>{data.journey.status === 'active' ? 'Pause journey' : 'Activate journey'}</button>}
@@ -1539,12 +1580,21 @@ function Admin() {
     </div></div>
     {message && <div className="notice" role="status">{message}<button onClick={() => setMessage('')} aria-label="Dismiss">×</button></div>}
     {data && !data.configuration?.cloudinaryConfigured && <div className="notice" role="status">Cloudinary is not configured. Media upload and playback are unavailable until private Cloudinary credentials are added to the server environment.</div>}
+    {data?.journey && selectedDelivery && <section className={`delivery-state-banner ${selectedDelivery.published && selectedDelivery.hasQr && selectedDelivery.verifiedRecipientCount ? 'delivered' : ''}`} aria-live="polite">
+      <div><b>Current delivery state</b><p>{!selectedDelivery.published ? selectedDelivery.status === 'paused' ? 'This journey is paused. Activate it before Arisha can enter.' : 'This journey is DRAFT. It will not appear to Arisha until published.' : !selectedDelivery.hasQr ? 'Published, but there is no active QR invitation yet.' : !selectedDelivery.verifiedRecipientCount ? 'QR is ready. Waiting for the recipient to scan and verify.' : `Fully delivered. ${selectedDelivery.verifiedRecipientCount} recipient account(s) verified; ${selectedDelivery.completedChapterCount} chapter(s) completed.`}</p></div>
+      {!selectedDelivery.published ? <button className="small-button" onClick={() => void setJourneyStatus('active')}>{selectedDelivery.status === 'paused' ? 'Activate Now' : 'Publish Now'}</button> : !selectedDelivery.hasQr ? <Link className="small-button" to={`/admin/qr?journeyId=${encodeURIComponent(selectedId)}`}>Generate QR</Link> : <Link className="small-button" to={`/admin/delivery`}>View Delivery Status</Link>}
+    </section>}
     {previewStage && <StagePreview stage={previewStage} onClose={() => setPreviewStage(null)} />}
     {(dialog === 'stage' || dialog === 'editStage') && data?.journey && <StageStudio
       initialStage={dialog === 'editStage' ? editingStage : null}
       onClose={() => { setDialog(null); setEditingStage(null) }}
       onSave={persistStage}
       onUpload={uploadStageAsset}
+      onGenerateChapterQR={stageId => {
+        setDialog(null)
+        setEditingStage(null)
+        navigate(`/admin/qr?journeyId=${encodeURIComponent(data.journey._id)}&chapterId=${encodeURIComponent(stageId)}`)
+      }}
       uploadProgress={adminUploadProgress}
     />}
     {(dialog === 'journey' || dialog === 'editJourney') && <div className="dialog-backdrop"><form className="dialog-card editor-card" onSubmit={dialog === 'journey' ? createJourney : saveJourneySettings}>
@@ -1557,11 +1607,11 @@ function Admin() {
       <button className="gold-button full" type="submit">{dialog === 'journey' ? 'Create journey' : 'Save journey details'}</button>
     </form></div>}
     {qrFormOpen && <div className="dialog-backdrop"><form className="dialog-card editor-card qr-create-card" onSubmit={createQR} aria-labelledby="qr-create-heading"><button type="button" className="dialog-close" onClick={closeQRForm} aria-label="Close">×</button><span className="eyebrow">PRIVATE ACCESS</span><h2 id="qr-create-heading">Create QR invitation</h2><p className="film-note">A private code is generated in this browser. The server stores only its verification hash; share the code separately from the QR.</p><label>Invitation label<input value={qrLabel} onChange={event => setQrLabel(event.target.value)} maxLength={100} required /></label><label>Name shown on the card<input value={qrRecipientName} onChange={event => setQrRecipientName(event.target.value)} maxLength={80} required /></label><label>Card heading<input value={qrHeadline} onChange={event => setQrHeadline(event.target.value)} maxLength={100} required /></label><label>Card message<input value={qrMessage} onChange={event => setQrMessage(event.target.value)} maxLength={140} /></label><label>Date printed on the card<input value={qrPrintedDate} onChange={event => setQrPrintedDate(event.target.value)} maxLength={40} /></label><div className="private-code-panel"><span>Strong private access code</span><strong>{showVerificationCode ? verificationCode : '••••••••••••••••'}</strong><div className="qr-actions"><button type="button" onClick={() => setShowVerificationCode(value => !value)}>{showVerificationCode ? 'Hide code' : 'Reveal code'}</button><button type="button" onClick={copyPrivateAccessCode} disabled={!verificationCode}>Copy code</button></div><small>Generated using browser cryptography. Closing this form clears it; the server stores only a hash.</small></div><button className="small-button qr-code-generate" type="button" onClick={regeneratePrivateCode}>Generate a new strong code</button><label>Expiry date and time (optional)<input type="datetime-local" value={qrExpiry} onChange={event => setQrExpiry(event.target.value)} /></label>{qrError && <p className="error" role="alert">{qrError}</p>}<button className="gold-button full" type="submit" disabled={creatingQR || verificationCode.length < 10}>{creatingQR ? 'Creating invitation…' : 'Generate QR and save invitation'}</button></form></div>}
-    {qr && <div className="qr-modal qr-dialog" role="dialog" aria-label="QR invitation"><button className="qr-close" onClick={closeQR} aria-label="Close">×</button><img className="qr-card-preview" src={qr.cardSvg} alt={`Floral invitation card for ${qrRecipientName}`} /><b>{qr.label || 'Private invitation'} · Active</b><small>{qr.expiresAt ? `Expires ${new Date(qr.expiresAt).toLocaleString()}` : 'No expiry'}</small><a href={`${qr.recipientUrl}?preview=1`} target="_blank" rel="noreferrer">Open live recipient link (read-only preview; no scan/claim)</a><div className="private-code-panel"><span>Private access code</span><strong>{showVerificationCode ? verificationCode : '••••••••••••••••'}</strong><div className="qr-actions"><button onClick={() => setShowVerificationCode(value => !value)}>{showVerificationCode ? 'Hide code' : 'Reveal code'}</button><button onClick={copyPrivateAccessCode}>Copy code</button></div><small>This code is held only in this admin page; closing it clears the code. The backend stores only a hash.</small></div><div className="qr-actions"><button onClick={downloadInvitationCard}>Download invitation card PNG</button><a href={qr.cardSvg} download="arisha-new-year-secret-invitation.svg">Card SVG</a><a href={qr.png} download="secret-journey-qr.png">QR PNG</a><a href={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`} download="secret-journey-qr.svg">QR SVG</a><button onClick={copyInvitationLink}>Copy link</button></div><small>Send the card/QR and private code in separate messages.</small></div>}
+    {qr && <div className="qr-modal qr-dialog" role="dialog" aria-label="QR invitation"><button className="qr-close" onClick={closeQR} aria-label="Close">×</button><img className="qr-card-preview" src={qr.cardSvg} alt={`Floral invitation card for ${qrRecipientName}`} /><b>{qr.label || 'Private invitation'} · Ready to Scan</b><small>{qr.expiresAt ? `Expires ${new Date(qr.expiresAt).toLocaleString()}` : 'No expiry'}</small><a href={`${qr.recipientUrl}?preview=1`} target="_blank" rel="noreferrer">Open live recipient link (read-only preview; no scan/claim)</a><div className="private-code-panel"><span>Private access code</span><strong>{showVerificationCode ? verificationCode : '••••••••••••••••'}</strong><div className="qr-actions"><button onClick={() => setShowVerificationCode(value => !value)}>{showVerificationCode ? 'Hide code' : 'Reveal code'}</button><button onClick={copyPrivateAccessCode}>Copy code</button></div><small>This code is held only in this admin page; closing it clears the code. The backend stores only a hash.</small></div><div className="qr-actions"><button onClick={downloadInvitationCard}>Download invitation card PNG</button><a href={qr.cardSvg} download="arisha-new-year-secret-invitation.svg">Card SVG</a><a href={qr.png} download="secret-journey-qr.png">QR PNG</a><a href={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`} download="secret-journey-qr.svg">QR SVG</a><button onClick={copyInvitationLink}>Copy link</button></div><small>Send the card/QR and private code in separate messages.</small></div>}
     <section className="stats-grid">{[
       ['Total journeys', stats.totalJourneys, 'Created by this admin'], ['Total chapters', stats.totalStages, 'Across your journeys'],
       ['Recipients', stats.totalRecipients, 'Verified accounts'], ['QR scans', stats.qrScans, 'Recorded invitation scans'],
-      ['Active invitations', stats.activeInvitations, 'Not expired or revoked'], ['Pending approvals', stats.pendingApprovals, 'Needs your review'],
+      ['Active invitations', stats.activeInvitations, 'Ready to scan'], ['Pending approvals', stats.pendingApprovals, 'Needs your review'],
       ['Approved submissions', stats.approvedSubmissions, 'Ready for the gallery'], ['Rejected submissions', stats.rejectedSubmissions, 'Resubmissions retained'],
       ['Completed chapters', stats.completedStages, `${stats.progress}% overall completion`], ['Family participants', stats.participants, 'Registered participants'],
       ['Photos', stats.photos, 'Stored privately'], ['Videos', stats.videos, 'Stored privately']
@@ -1601,7 +1651,7 @@ function Admin() {
     {data?.journey && <section className="panel admin-lower-panel" id="recipients"><div className="panel-heading"><div><span>VERIFIED ACCESS</span><h2>Recipients</h2></div></div>{currentRecipients.length ? currentRecipients.map(recipient => <div className="review-inline" id={`notification-target-${recipient._id}`} key={recipient._id}><span><b>{recipient.name}</b><small>{recipient.email} · {recipient.journey?.title} · verified {new Date(recipient.verifiedAt).toLocaleDateString()}</small></span><small>{recipient.isActive ? 'Active' : 'Disabled'}</small></div>) : <p className="empty-state">Recipients will appear after verifying an invitation.</p>}</section>}
     {data?.journey && <section className="panel admin-lower-panel" id="participants"><div className="panel-heading"><div><span>CONSENTED FAMILY MEMORIES</span><h2>Participant approvals</h2></div></div>{currentParticipants.length ? currentParticipants.map((participant: any) => <div className="review-card" id={`notification-target-${participant._id}`} key={participant._id}><b>{participant.nickname || participant.name}</b><small>{participant.stage?.title} · {participant.status} · {new Date(participant.createdAt).toLocaleString()}</small><div className="review-media">{participant.mediaAssets?.map((asset: MediaAsset) => asset.resourceType === 'video' ? <video key={asset._id} src={asset.secureUrl} controls playsInline /> : <img key={asset._id} src={asset.secureUrl} alt={asset.title || participant.name} />)}</div>{participant.status === 'pending' && <div className="review-actions"><button className="small-button" onClick={() => reviewParticipant(participant._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewParticipant(participant._id, 'rejected')}>Reject</button></div>}{participant.history?.map((entry: any, index: number) => <small key={`${entry.status}-${index}`} className="review-history-item">{entry.status}{entry.reason ? `: ${entry.reason}` : ''}</small>)}</div>) : <p className="empty-state">Consented family memories will appear here for review.</p>}</section>}
     {currentQuizAttempts.length > 0 && <section className="panel admin-lower-panel" id="notification-quiz-reviews"><div className="panel-heading"><div><span>MANUAL REVIEW</span><h2>Short-answer quiz responses</h2></div></div>{currentQuizAttempts.map((attempt: any) => <div className="review-inline" id={`notification-target-${attempt._id}`} key={attempt._id}><span><b>{attempt.stage?.title} · {attempt.recipient?.name}</b><small>{attempt.answers.map((answer: any) => String(answer.answer)).join(' · ')} · {attempt.reviewStatus}</small></span>{attempt.reviewStatus === 'pending' && <><button className="small-button" onClick={() => reviewQuiz(attempt._id, 'approved')}>Approve</button><button className="small-button reject-button" onClick={() => reviewQuiz(attempt._id, 'rejected')}>Request retry</button></>}</div>)}</section>}
-    {data?.journey && <section className="panel admin-lower-panel" id="qr"><div className="panel-heading"><div><span>PRIVATE ACCESS</span><h2>My QR Invitations</h2></div><button className="small-button" onClick={openQRForm}>{currentInvitations.length ? 'Create another QR invitation' : 'Generate QR invitation'}</button></div><p className="film-note">You can create multiple separate invitations for this journey. Each gets its own link and private code; existing invitations remain active until they expire or are revoked.</p><div className="qr-workflow" aria-label="QR invitation workflow">{qrWorkflowSteps.map(step => <article className="qr-workflow-step" key={step.title}><b>{step.title}</b><strong>{step.status}</strong><small>{step.detail}</small></article>)}</div>{!hasPublishedStage && data.journey.status !== 'active' && <button className="small-button" onClick={() => void setJourneyStatus('active')}>Activate journey</button>}{!hasPublishedStage && data.journey.status === 'active' && !data.stages.length && <button className="small-button" onClick={() => setDialog('stage')}>Create a stage</button>}{!hasPublishedStage && data.stages.length > 0 && <a className="small-button qr-workflow-action" href="#journeys">Go to stages and publish one</a>}    {currentInvitations.length ? currentInvitations.map((invitation: any) => <div className="review-card qr-history-card" id={`notification-target-${invitation._id}`} key={invitation._id}><b>{invitation.label || invitation.journey?.title || 'Journey invitation'}</b><small>Status: {invitation.revokedAt ? 'revoked' : invitation.usedAt ? 'claimed' : invitation.expiresAt && new Date(invitation.expiresAt) <= new Date() ? 'expired' : 'active'} · {invitation.scans?.length || 0} scan(s) · {invitation.expiresAt ? `expires ${new Date(invitation.expiresAt).toLocaleString()}` : 'no expiry'}</small>{invitation.scans?.map((scan: any, index: number) => <small key={`${scan.at}-${index}`}>Scan {new Date(scan.at).toLocaleString()} · {scan.device}</small>)}{!invitation.revokedAt && !invitation.usedAt && <button className="small-button reject-button" onClick={() => revokeInvitation(invitation._id)}>Revoke</button>}</div>) : <p className="empty-state">{data.journey.status !== 'active' ? 'Activate the journey before creating an invitation.' : !data.stages.length ? 'A QR invitation does not create stages. Create and publish a stage first.' : !hasPublishedStage ? 'Publish an existing stage to create its QR invitation.' : 'No invitations yet. Generate one to view its QR image and share its private access code separately.'}</p>}</section>}
+    {data?.journey && <section className="panel admin-lower-panel" id="qr"><div className="panel-heading"><div><span>PRIVATE ACCESS</span><h2>QR &amp; Invitations</h2></div><Link className="small-button" to={`/admin/qr?journeyId=${encodeURIComponent(data.journey._id)}`}>Open QR Manager</Link></div><p className="film-note">Manage journey and chapter QRs, scan limits, recipient verification and cancellation from the dedicated invitation workspace.</p><div className="qr-workflow" aria-label="Journey invitation workflow">{qrWorkflowSteps.map(step => <article className="qr-workflow-step" key={step.title}><b>{step.title}</b><strong>{step.status}</strong><small>{step.detail}</small></article>)}</div>{currentInvitations.length ? currentInvitations.map((invitation: any) => <div className="review-card qr-history-card" id={`notification-target-${invitation._id}`} key={invitation._id}><b>{invitation.label || invitation.journey?.title || 'Journey invitation'}</b><small>Status: {invitation.status === 'cancelled' || invitation.revokedAt ? 'Cancelled' : invitation.status === 'used' || invitation.usedAt ? 'Already Scanned' : invitation.status === 'expired' || invitation.expiresAt && new Date(invitation.expiresAt) <= new Date() ? 'Expired' : 'Ready to Scan'} · {invitation.scans?.length || 0} scan(s) · {invitation.expiresAt ? `expires ${new Date(invitation.expiresAt).toLocaleString()}` : 'no expiry'}</small>{invitation.scans?.map((scan: any, index: number) => <small key={`${scan.at}-${index}`}>Scan {new Date(scan.at).toLocaleString()} · {scan.device}</small>)}{!invitation.revokedAt && !invitation.usedAt && <button className="small-button reject-button" onClick={() => cancelInvitation(invitation._id)}>Cancel Invitation</button>}</div>) : <p className="empty-state">No QR invitations for this journey yet. Open the QR Manager to create a journey or chapter invitation.</p>}</section>}
     {data?.journey && <section className="panel admin-lower-panel" id="media-gallery"><div className="panel-heading"><div><span>PRIVATE ASSETS</span><h2>Media gallery</h2></div></div>
       <div className="gallery-tools"><label className="gallery-search"><Search size={16} /><input value={adminMediaQuery} onChange={event => setAdminMediaQuery(event.target.value)} placeholder="Search title, chapter, purpose..." aria-label="Search admin media" /></label><label className="gallery-select"><span className="sr-only">Filter assets</span><select value={adminMediaFilter} onChange={event => setAdminMediaFilter(event.target.value)}><option value="all">All statuses and types</option><option value="image">Images</option><option value="video">Videos</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="rejected">Rejected</option></select></label></div>
       {currentMedia.length ? filteredAdminMedia.length ? <div className="gallery-grid">{filteredAdminMedia.map(asset => <article className="gallery-item" key={asset._id}>{asset.resourceType === 'video' ? <video src={asset.secureUrl} controls playsInline /> : <img src={asset.secureUrl} alt={asset.title || 'Journey media'} loading="lazy" />}<b>{asset.title || asset.resourceType}</b><small>{asset.stage?.title || 'Welcome media'} · {asset.approvalStatus}</small>{asset.approvalStatus === 'approved' && <a className="download-link" href={`${apiBaseUrl}/admin/media/${asset._id}/download`}>Download private copy</a>}{asset.approvalStatus === 'approved' && asset.purpose !== 'final-film' && <button className="text-button download-permission" onClick={() => updateDownloadPermission(asset, !asset.downloadAllowed)}>{asset.downloadAllowed ? 'Disable recipient downloads' : 'Allow recipient downloads'}</button>}</article>)}</div> : <p className="empty-state">No media matches those filters.</p> : <p className="empty-state">Media will appear here after Cloudinary is configured and files are uploaded.</p>}</section>}
@@ -1655,7 +1705,7 @@ function Admin() {
       <AdminSectionPlaceholder id="gift-map" title="The Secret Gift Map" description="Create a journey first, then prepare its private gift hunt." />
       <AdminSectionPlaceholder id="settings" title="Settings" description={unavailableSectionMessage} />
     </>}
-  </>
+  </div>
 }
 
 function AdminHelpRequests({ conversations, onRefresh }: { conversations: any[]; onRefresh: () => Promise<void> }) {
@@ -1702,6 +1752,80 @@ function AdminHelpRequests({ conversations, onRefresh }: { conversations: any[];
       <div className="help-actions"><button className="small-button" disabled={busy === conversation._id || !(drafts[conversation._id] || '').trim()} onClick={() => void reply(conversation._id)}>{busy === conversation._id ? 'Sending…' : 'Send private reply'}</button>{conversation.status !== 'resolved' && <button className="small-button" disabled={busy === conversation._id} onClick={() => void resolve(conversation._id)}>Mark resolved</button>}</div>
     </article>) : <p className="empty-state">Private recipient help messages will appear here.</p>}
   </section>
+}
+
+function AdminNotifications() {
+  const navigate = useNavigate()
+  const [notifications, setNotifications] = useState<any[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [filter, setFilter] = useState<'all' | 'unread'>('all')
+  const [busyId, setBusyId] = useState('')
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    try {
+      const { data } = await api.get('/notifications')
+      setNotifications(data.notifications || [])
+      setError('')
+    } catch (requestError: any) {
+      setError(requestError.response?.data?.message || 'Could not load notifications.')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void refresh() }, [refresh])
+
+  async function openNotification(notification: any) {
+    setBusyId(notification._id)
+    if (!notification.read) {
+      try {
+        await api.post(`/notifications/${notification._id}/read`)
+        setNotifications(current => current.map(item => item._id === notification._id ? { ...item, read: true } : item))
+      } catch (requestError: any) {
+        setError(requestError.response?.data?.message || 'Could not mark this notification as read.')
+        setBusyId('')
+        return
+      }
+    }
+    navigate(notificationHref(notification, 'admin'))
+    setBusyId('')
+  }
+
+  const visibleNotifications = filter === 'unread'
+    ? notifications.filter(notification => !notification.read)
+    : notifications
+
+  return <main className="qr-page admin-notifications-page">
+    <header className="qr-page-heading">
+      <div><span className="eyebrow">YOUR PRIVATE CREATOR STUDIO</span><h1>Notifications</h1><p>Updates about invitations, chapters, submissions and recipient messages.</p></div>
+      <div className="qr-heading-actions"><button className="qr-secondary-button" type="button" onClick={() => void refresh()}>Refresh</button></div>
+    </header>
+    {error && <p className="qr-error" role="alert">{error}</p>}
+    <section className="notification-page-toolbar" aria-label="Notification filters">
+      <p>{notifications.filter(notification => !notification.read).length} unread</p>
+      <div role="group" aria-label="Filter notifications">
+        <button type="button" className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>All</button>
+        <button type="button" className={filter === 'unread' ? 'active' : ''} onClick={() => setFilter('unread')}>Unread</button>
+      </div>
+    </section>
+    {loading && <p className="qr-empty" role="status">Loading notifications…</p>}
+    {!loading && visibleNotifications.length > 0 && <section className="notification-page-list" aria-label="Notifications">
+      {visibleNotifications.map((notification, index) => <button
+        className={`notification-item notification-page-item ${notification.read ? '' : 'unread'}`}
+        key={notification._id || `${notification.createdAt}-${index}`}
+        disabled={busyId === notification._id}
+        onClick={() => void openNotification(notification)}
+      >
+        <b>{notification.title}</b>
+        <span>{notification.message}</span>
+        <small>{notification.createdAt ? new Date(notification.createdAt).toLocaleString() : 'Recently'}</small>
+        {!notification.read && <em>Unread</em>}
+      </button>)}
+    </section>}
+    {!loading && visibleNotifications.length === 0 && <p className="qr-empty">{filter === 'unread' ? 'You are all caught up.' : 'No notifications yet.'}</p>}
+  </main>
 }
 
 function StagePreview({ stage, onClose }: { stage: Stage; onClose: () => void }) {
@@ -2108,6 +2232,8 @@ function RecipientHelp({ journeyId, stages }: { journeyId: string; stages: Stage
 function Recipient() {
   const location = useLocation()
   const [data, setData] = useState<any>(null)
+  const [journeys, setJourneys] = useState<any[]>([])
+  const [selectedJourneyId, setSelectedJourneyId] = useState(() => new URLSearchParams(location.search).get('journeyId') || '')
   const [error, setError] = useState('')
   const [selectedStage, setSelectedStage] = useState<Stage | null>(null)
   const handledNotificationRef = useRef('')
@@ -2125,9 +2251,23 @@ function Recipient() {
     }
   }, [selectedStage])
   const refresh = useCallback(async () => {
-    try { const { data } = await api.get('/recipient/journey'); setData(data); setError('') }
+    try {
+      const journeyList = await api.get('/recipient/journeys')
+      const available = journeyList.data.journeys || []
+      setJourneys(available)
+      const journeyId = selectedJourneyId || available[0]?._id || ''
+      if (!journeyId) {
+        setData(null)
+        setError('')
+        return
+      }
+      const { data } = await api.get('/recipient/journey', { params: { journeyId } })
+      setSelectedJourneyId(journeyId)
+      setData(data)
+      setError('')
+    }
     catch (err: any) { setData(null); setError(err.response?.data?.message || 'Could not load this journey') }
-  }, [])
+  }, [selectedJourneyId])
   useEffect(() => { void refresh() }, [refresh])
   const stages: Stage[] = data?.stages || []
   useEffect(() => {
@@ -2173,7 +2313,26 @@ function Recipient() {
     return () => window.cancelAnimationFrame(frame)
   }, [data, location.hash, location.search])
   const percent = stages.length ? Math.round(stages.filter(stage => stage.status === 'completed').length / stages.length * 100) : 0
-  return <><div className="recipient-heading"><span className="eyebrow">YOUR JOURNEY</span><h1>Welcome, {data?.journey?.recipientName || getSession()?.name || 'beautiful soul'}.</h1><p>{data?.journey?.title || 'Your private story is being prepared.'}</p></div>
+  return <><div className="recipient-heading"><span className="eyebrow">YOUR LITTLE WORLD</span><h1>Welcome, {data?.journey?.recipientName || getSession()?.name || 'beautiful soul'}.</h1><p>Every journey holds a different surprise. Choose where your heart wants to wander.</p></div>
+    {journeys.length > 0 && <section className="recipient-journey-grid" aria-label="Your journeys">{journeys.map(journey => <article className={`recipient-journey-card ${journey.status === 'completed' ? 'completed' : ''} ${String(journey._id) === selectedJourneyId ? 'selected' : ''}`} key={journey._id}>
+      <span className="recipient-journey-status">{journey.status === 'completed' ? 'Journey Completed ❤️' : journey.status === 'in_progress' ? 'In Progress' : 'New Journey'}</span>
+      {journey.newChapterAvailable && <span className="new-chapter-badge">New chapter available</span>}
+      <h2>{journey.title}</h2>
+      {journey.description && <p>{journey.description}</p>}
+      <small>{journey.completedChapterCount || 0} of {journey.stageCount || 0} chapters · {journey.progressPercentage || 0}% complete</small>
+      {journey.status === 'completed' && journey.completedAt && <small>Completed on {new Date(journey.completedAt).toLocaleDateString()}</small>}
+      {journey.status === 'completed' && journey.averageRating > 0 && <small>Your average: {journey.averageRating} / 5</small>}
+      <div className="recipient-journey-progress"><i style={{ width: `${journey.progressPercentage || 0}%` }} /></div>
+      <button className="gold-button" onClick={() => {
+        if (journey.status === 'completed') {
+          if (journey.allowRevisit) window.location.assign(`/recipient/journey/${journey._id}/celebration`)
+          else window.location.assign(`/recipient?journeyId=${journey._id}`)
+        } else {
+          setSelectedJourneyId(String(journey._id))
+          window.history.replaceState(null, '', `/recipient?journeyId=${journey._id}`)
+        }
+      }}>{journey.status === 'in_progress' ? 'Continue Journey' : journey.status === 'completed' ? (journey.allowRevisit ? 'Revisit' : 'View Journey') : 'Begin Your Story'} <ArrowRight size={15} /></button>
+    </article>)}</section>}
     {error && <div className="notice" role="alert">{error}</div>}
     {data && <>{data.journey.settings?.welcomeVideoUrl && <WelcomeVideo src={data.journey.settings.welcomeVideoUrl} />}<section className="journey-progress" id="journey-progress"><span>Journey progress</span><div><i style={{ width: `${percent}%` }} /></div><b>{percent}%</b></section>
       {data.journey.giftHuntStatus === 'paused'
@@ -2184,7 +2343,7 @@ function Recipient() {
         <section className="stage-grid">{stages.map((stage, index) => {
           const locked = stage.status === 'locked'
           return <motion.article className={`memory-card experience-${stage.type || 'mixed'} ${stage.status}`} id={`notification-target-${stage._id}`} key={stage._id} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: index * 0.08 }}>
-            <div className="card-art" style={!locked && stage.coverImageUrl ? { backgroundImage: `linear-gradient(0deg,rgba(0,0,0,.4),rgba(0,0,0,.08)),url("${stage.coverImageUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}><span>{String(stage.number).padStart(2, '0')}</span>{locked && <LockKeyhole />}</div><div className="card-copy"><span>CHAPTER {String(stage.number).padStart(2, '0')} · {locked ? 'LOCKED' : stage.type === 'story' ? 'STORY' : stage.type === 'quiz' ? 'CHALLENGE' : stage.type === 'memory' ? 'MEMORY' : 'EXPERIENCE'}</span><h2>{locked ? 'A secret awaits' : stage.title || 'A chapter awaits'}</h2><p>{locked ? 'Complete the previous chapter to uncover it.' : stage.subtitle || ''}</p>{locked ? <small>Unlocks as your journey unfolds</small> : <button className="text-gold" onClick={() => setSelectedStage(stage)}>{stage.status === 'completed' ? 'Revisit chapter' : 'Begin chapter'} <ArrowRight size={15} /></button>}{stage.latestSubmission && <small className="stage-review-status">Review: {stage.latestSubmission.status}</small>}</div>
+            <div className="card-art" style={!locked && stage.coverImageUrl ? { backgroundImage: `linear-gradient(0deg,rgba(0,0,0,.4),rgba(0,0,0,.08)),url("${stage.coverImageUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}><span>{String(stage.number).padStart(2, '0')}</span>{locked && <LockKeyhole />}</div>                        <div className="card-copy"><span>CHAPTER {String(stage.number).padStart(2, '0')} · {locked ? 'LOCKED' : stage.type === 'story' ? 'STORY' : stage.type === 'quiz' ? 'CHALLENGE' : stage.type === 'memory' ? 'MEMORY' : 'EXPERIENCE'}</span><h2>{locked ? 'A secret awaits' : stage.title || 'A chapter awaits'}</h2><p>{locked ? 'Complete the previous chapter to unlock' : stage.subtitle || ''}</p>{locked ? <button className="text-gold" onClick={() => setError('Finish the previous chapter first to open this surprise ❤️')}><LockKeyhole size={14} /> Complete previous chapter</button> : <button className="text-gold" onClick={() => window.location.assign(`/recipient/journey/${data.journey._id}/chapter/${stage._id}`)}>{stage.status === 'completed' ? 'Revisit chapter' : 'Begin chapter'} <ArrowRight size={15} /></button>}{stage.latestSubmission && <small className="stage-review-status">Review: {stage.latestSubmission.status}</small>}</div>
           </motion.article>
         })}</section>
       </> : <p className="empty-state recipient-empty">Your creator is still preparing the chapters.</p>}
@@ -2370,8 +2529,15 @@ export default function App() {
     <BrowserRouter><Routes>
     <Route path="/" element={<Landing />} /><Route path="/login" element={<Login />} /><Route path="/forgot-password" element={<ForgotPassword />} /><Route path="/reset-password" element={<ResetPassword />} /><Route path="/setup" element={<SetupAdmin />} /><Route path="/invite/:token" element={<Invite />} /><Route path="/journey/:token" element={<Invite />} />
     <Route path="/admin" element={<Protected role="admin"><Admin /></Protected>} />
+    {ADMIN_NAV_ITEMS.filter(item => ADMIN_DASHBOARD_SECTIONS.has(item.section)).map(item => <Route key={item.path} path={item.path} element={<Protected role="admin"><Admin /></Protected>} />)}
+    <Route path="/admin/qr" element={<Protected role="admin"><QrManager /></Protected>} />
+    <Route path="/admin/delivery" element={<Protected role="admin"><JourneyDeliveryStatus /></Protected>} />
     <Route path="/admin/preview" element={<Protected role="admin"><RecipientPreview /></Protected>} />
+    <Route path="/admin/notifications" element={<Protected role="admin"><AdminNotifications /></Protected>} />
     <Route path="/recipient" element={<Protected role="recipient"><Recipient /></Protected>} />
+    <Route path="/recipient/journey/:journeyId/chapter/:chapterId" element={<Protected role="recipient"><RecipientChapterPlayer /></Protected>} />
+    <Route path="/recipient/journey/:journeyId/celebration" element={<Protected role="recipient"><JourneyCompletionCelebration /></Protected>} />
+    <Route path="/recipient/journey/:journeyId/revisit" element={<Protected role="recipient"><ReadOnlyJourneyView /></Protected>} />
     <Route path="/recipient/letter/:stageId" element={<Protected role="recipient"><RecipientLetterPage /></Protected>} />
     <Route path="/recipient/final-reveal" element={<Protected role="recipient"><FinalReveal /></Protected>} />
     <Route path="*" element={<Navigate to="/" replace />} />

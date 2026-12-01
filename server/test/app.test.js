@@ -8,7 +8,7 @@ const request = require('supertest');
 const vercelApi = require('../../api');
 const app = require('../src/app');
 const auth = require('../src/middleware/auth');
-const { Notification } = require('../src/models');
+const { Notification, QRInvitation, ChapterUnlockException } = require('../src/models');
 const { getPasswordResetMailConfig } = require('../src/password-reset-mailer');
 
 test('notification records remain backward compatible and accept structured destinations', async () => {
@@ -41,6 +41,54 @@ test('notification records remain backward compatible and accept structured dest
   );
 });
 
+test('QR invitation defaults preserve old journey invitations and support chapter exception records', async () => {
+  const legacyQr = new QRInvitation({
+    journey: new mongoose.Types.ObjectId(),
+    tokenHash: 'a'.repeat(64),
+    verificationCodeHash: 'b'.repeat(64)
+  });
+  const chapterQr = new QRInvitation({
+    journey: new mongoose.Types.ObjectId(),
+    chapterId: new mongoose.Types.ObjectId(),
+    level: 'chapter',
+    bypassSequentialUnlock: true,
+    tokenHash: 'c'.repeat(64),
+    verificationCodeHash: 'd'.repeat(64)
+  });
+  const exception = new ChapterUnlockException({
+    recipientId: new mongoose.Types.ObjectId(),
+    journeyId: new mongoose.Types.ObjectId(),
+    chapterId: new mongoose.Types.ObjectId(),
+    invitationId: new mongoose.Types.ObjectId(),
+    expiresAt: new Date(Date.now() + 60_000)
+  });
+
+  await legacyQr.validate();
+  await chapterQr.validate();
+  await exception.validate();
+  assert.equal(legacyQr.level, 'journey');
+  assert.equal(legacyQr.status, 'active');
+  assert.equal(legacyQr.bypassSequentialUnlock, false);
+  assert.equal(legacyQr.maxScans, null);
+  assert.equal(chapterQr.level, 'chapter');
+  assert.equal(exception.reason, 'special_qr');
+});
+
+test('admin QR workflow routes require an admin session', async () => {
+  const requests = [
+    request(app).get('/api/admin/invitations'),
+    request(app).get('/api/admin/delivery-status'),
+    request(app).get('/api/admin/audit/chapter-unlocks'),
+    request(app).post('/api/admin/journeys/507f1f77bcf86cd799439011/invitations'),
+    request(app).post('/api/admin/journeys/507f1f77bcf86cd799439011/chapters/507f1f77bcf86cd799439012/invitations'),
+    request(app).patch('/api/admin/invitations/507f1f77bcf86cd799439013/cancel'),
+    request(app).post('/api/admin/journeys/publish-drafts')
+  ];
+  const responses = await Promise.all(requests);
+
+  for (const response of responses) assert.equal(response.status, 401);
+});
+
 test('demo notifications include unread totals', { skip: Boolean(process.env.MONGODB_URI) }, async () => {
   const login = await request(app)
     .post('/api/auth/login')
@@ -52,6 +100,28 @@ test('demo notifications include unread totals', { skip: Boolean(process.env.MON
   assert.equal(notifications.status, 200);
   assert.deepEqual(notifications.body.notifications, []);
   assert.equal(notifications.body.unreadCount, 0);
+});
+
+test('local loopback origins and configured production origins are allowed', async () => {
+  const local = await request(app)
+    .options('/api/auth/login')
+    .set('Origin', 'http://127.0.0.1:5175')
+    .set('Access-Control-Request-Method', 'POST');
+  assert.equal(local.status, 204);
+  assert.equal(local.headers['access-control-allow-origin'], 'http://127.0.0.1:5175');
+
+  const production = await request(app)
+    .options('/api/auth/login')
+    .set('Origin', 'https://surpise-gift-02.vercel.app')
+    .set('Access-Control-Request-Method', 'POST');
+  assert.equal(production.status, 204);
+  assert.equal(production.headers['access-control-allow-origin'], 'https://surpise-gift-02.vercel.app');
+
+  const cookieRequest = await request(app)
+    .post('/api/notifications/not-an-id/read')
+    .set('Origin', 'http://127.0.0.1:5175')
+    .set('Cookie', 'sj_session=test');
+  assert.notEqual(cookieRequest.status, 403);
 });
 
 test('Vercel sends API requests to Express before the SPA fallback', () => {
@@ -85,7 +155,7 @@ test('Vercel API entry returns backend JSON for health and unauthenticated sessi
   assert.match(session.headers['content-type'], /application\/json/);
 });
 
-test('rate limiters use the trusted proxy IP and tolerate Forwarded headers', async () => {
+test('auth rate limits use the trusted proxy IP without locking out session refreshes', async () => {
   assert.equal(app.get('trust proxy'), 1);
 
   const forwardedOnly = await request(app)
@@ -99,11 +169,15 @@ test('rate limiters use the trusted proxy IP and tolerate Forwarded headers', as
   assert.equal(firstRequest.status, 401);
   assert.equal(otherClient.status, 401);
 
-  for (let attempt = 0; attempt < 19; attempt += 1) {
+  for (let attempt = 0; attempt < 25; attempt += 1) {
     const response = await request(app).get('/api/auth/me').set('X-Forwarded-For', clientIp);
     assert.equal(response.status, 401);
   }
-  const limited = await request(app).get('/api/auth/me').set('X-Forwarded-For', clientIp);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const response = await request(app).post('/api/auth/logout').set('X-Forwarded-For', clientIp);
+    assert.equal(response.status, 204);
+  }
+  const limited = await request(app).post('/api/auth/logout').set('X-Forwarded-For', clientIp);
   assert.equal(limited.status, 429);
 });
 

@@ -24,6 +24,21 @@ const notificationSections = {
   recipient: new Set(['journey-progress', 'gift-hunt', 'help-request'])
 }
 
+const adminSectionPaths = {
+  overview: '/admin/overview',
+  journeys: '/admin/journeys',
+  'letters-quizzes': '/admin/letters-quizzes',
+  qr: '/admin/qr',
+  recipients: '/admin/recipients',
+  participants: '/admin/family-memories',
+  'media-gallery': '/admin/media-gallery',
+  submissions: '/admin/submissions',
+  'final-film': '/admin/final-film',
+  'gift-map': '/admin/gift-map',
+  settings: '/admin/settings',
+  'help-requests': '/admin/help-requests'
+}
+
 function legacyNotificationType(title) {
   const titleLower = title.toLowerCase()
   const legacyTitles = [
@@ -53,6 +68,9 @@ export function notificationHref(notification, role) {
   const type = notification.type || legacyNotificationType(notification.title || '')
   const target = notificationTargets[type]
   if (target?.role === role) {
+    const destinationPath = role === 'admin' && target.section
+      ? adminSectionPaths[target.section] || target.path
+      : target.path
     const stored = notification.destination
     const destinationIsValid = stored?.path === target.path && stored?.section === target.section
     const queryData = destinationIsValid && stored.query && typeof stored.query === 'object' ? stored.query : {}
@@ -71,9 +89,9 @@ export function notificationHref(notification, role) {
     if (type) params.set('notificationType', type)
     if (target.section) {
       params.set('section', target.section)
-      return `${target.path}?${params.toString()}#${target.section}`
+      return `${destinationPath}?${params.toString()}#${target.section}`
     }
-    return `${target.path}${params.toString() ? `?${params.toString()}` : ''}`
+    return `${destinationPath}${params.toString() ? `?${params.toString()}` : ''}`
   }
 
   const legacyLink = notification.link
@@ -86,12 +104,15 @@ export function notificationHref(notification, role) {
         const sections = notificationSections[role]
         const section = parsed.hash.slice(1)
         if (allowedFinalReveal) return '/recipient/final-reveal'
-        if (sections.has(section)) return `${rolePath}?section=${encodeURIComponent(section)}#${section}`
+        if (sections.has(section)) {
+          const destinationPath = role === 'admin' ? adminSectionPaths[section] || rolePath : rolePath
+          return `${destinationPath}?section=${encodeURIComponent(section)}#${section}`
+        }
         return rolePath
       }
     } catch {
-      return role === 'admin' ? '/admin#overview' : '/recipient#journey-progress'
+      return role === 'admin' ? '/admin/overview' : '/recipient#journey-progress'
     }
   }
-  return role === 'admin' ? '/admin#overview' : '/recipient#journey-progress'
+  return role === 'admin' ? '/admin/overview' : '/recipient#journey-progress'
 }

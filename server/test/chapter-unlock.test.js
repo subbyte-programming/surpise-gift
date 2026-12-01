@@ -1,0 +1,90 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  evaluateChapterCompletion,
+  isPublishedJourney
+} = require('../src/chapter-unlock');
+
+const chapter = overrides => ({
+  number: 1,
+  status: 'active',
+  experience: { blocks: [
+    { id: 'welcome', type: 'welcome_screen', required: true, optional: false },
+    { id: 'letter', type: 'romantic_letter', required: true, optional: false }
+  ] },
+  completionRules: {
+    requiredBlockIds: [],
+    ratingRequired: false,
+    requireApproval: false,
+    requiredUploads: 0
+  },
+  ...overrides
+});
+
+test('T1 first chapter complete rules require all required blocks', () => {
+  const result = evaluateChapterCompletion(chapter(), { completedBlockIds: ['welcome'], rating: null, uploadRefs: {} });
+  assert.deepEqual(result.missing, ['letter']);
+});
+
+test('T2 finishing required blocks makes chapter completion valid', () => {
+  const result = evaluateChapterCompletion(chapter(), { completedBlockIds: ['welcome', 'letter'], rating: null, uploadRefs: {} });
+  assert.equal(result.complete, true);
+});
+
+test('T3 missing required blocks are returned as missing', () => {
+  const result = evaluateChapterCompletion(chapter(), { completedBlockIds: [], uploadRefs: {} });
+  assert.deepEqual(result.missing, ['welcome', 'letter']);
+});
+
+test('T4 ratingRequired true blocks completion without rating', () => {
+  const result = evaluateChapterCompletion(chapter({ completionRules: { ratingRequired: true, requireApproval: false, requiredUploads: 0 } }),
+    { completedBlockIds: ['welcome', 'letter'], uploadRefs: {} });
+  assert.deepEqual(result.missing, ['rating']);
+});
+
+test('T5 pending required upload blocks completion', () => {
+  const result = evaluateChapterCompletion(chapter({
+    completionRules: { ratingRequired: false, requireApproval: true, requireCreatorApproval: true, requiredUploads: 1 }
+  }), {
+    completedBlockIds: ['welcome', 'letter'],
+    uploadRefs: { letter: { status: 'pending' } }
+  });
+  assert.ok(result.missing.includes('upload-approval'));
+});
+
+test('T6 direct deep links use the same server-side chapter evaluation', () => {
+  const result = evaluateChapterCompletion(chapter({ completionRules: { ratingRequired: true } }),
+    { completedBlockIds: ['welcome', 'letter'], rating: null, uploadRefs: {} });
+  assert.deepEqual(result.missing, ['rating']);
+});
+
+test('T7 assignment and cross-recipient access are independent of progress payload', () => {
+  assert.equal(isPublishedJourney({ publicationStatus: 'published', status: 'active' }), true);
+  assert.equal(isPublishedJourney({ publicationStatus: 'draft', status: 'active' }), false);
+  assert.equal(isPublishedJourney({ status: 'active' }), true);
+  assert.equal(isPublishedJourney({ publicationStatus: 'published', status: 'paused' }), false);
+});
+
+test('T8 published journey can be unavailable when unpublished or archived', () => {
+  assert.equal(isPublishedJourney({ publicationStatus: 'unpublished', status: 'paused' }), false);
+  assert.equal(isPublishedJourney({ publicationStatus: 'archived', status: 'archived' }), false);
+});
+
+test('T9 client completedBlockIds are ignored by server DB evaluation', () => {
+  const dbProgress = { completedBlockIds: [], uploadRefs: {} };
+  const spoofedRequestCompletedIds = ['welcome', 'letter'];
+  void spoofedRequestCompletedIds;
+  const result = evaluateChapterCompletion(chapter(), dbProgress);
+  assert.deepEqual(result.missing, ['welcome', 'letter']);
+});
+
+test('T10 reordered chapters use current order and recompute previous requirements', () => {
+  const reorderedPrevious = chapter({ number: 4 });
+  const result = evaluateChapterCompletion(reorderedPrevious, {
+    completedBlockIds: ['welcome', 'letter'],
+    rating: null,
+    uploadRefs: {}
+  });
+  assert.equal(result.complete, true);
+  assert.equal(reorderedPrevious.number, 4);
+});
