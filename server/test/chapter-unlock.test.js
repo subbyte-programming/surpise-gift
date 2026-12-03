@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { Journey } = require('../src/models');
 const {
   evaluateChapterCompletion,
   isPublishedJourney
@@ -60,6 +61,7 @@ test('T6 direct deep links use the same server-side chapter evaluation', () => {
 
 test('T7 assignment and cross-recipient access are independent of progress payload', () => {
   assert.equal(isPublishedJourney({ publicationStatus: 'published', status: 'active' }), true);
+  assert.equal(isPublishedJourney({ publicationStatus: 'draft', status: 'draft' }), false);
   assert.equal(isPublishedJourney({ publicationStatus: 'draft', status: 'active' }), false);
   assert.equal(isPublishedJourney({ status: 'active' }), true);
   assert.equal(isPublishedJourney({ publicationStatus: 'published', status: 'paused' }), false);
@@ -68,6 +70,17 @@ test('T7 assignment and cross-recipient access are independent of progress paylo
 test('T8 published journey can be unavailable when unpublished or archived', () => {
   assert.equal(isPublishedJourney({ publicationStatus: 'unpublished', status: 'paused' }), false);
   assert.equal(isPublishedJourney({ publicationStatus: 'archived', status: 'archived' }), false);
+});
+
+test('T8a legacy active journey without publicationStatus remains published after model hydration', () => {
+  const legacyJourney = new Journey({ status: 'active' });
+  assert.equal(legacyJourney.publicationStatus, undefined);
+  assert.equal(isPublishedJourney(legacyJourney), true);
+});
+
+test('T8b active journey with draft publicationStatus is unavailable until published', () => {
+  assert.equal(isPublishedJourney({ status: 'active', publicationStatus: 'draft' }), false);
+  assert.equal(isPublishedJourney({ status: 'paused', publicationStatus: 'draft' }), false);
 });
 
 test('T9 client completedBlockIds are ignored by server DB evaluation', () => {

@@ -43,9 +43,11 @@ function evaluateChapterCompletion(stage, progress) {
 }
 
 function isPublishedJourney(journey) {
+  const active = ['active', 'completed'].includes(journey?.status);
+  if (!active) return false;
+
   if (journey?.publicationStatus === 'published') return ['active', 'completed'].includes(journey.status);
-  if (journey?.publicationStatus) return false;
-  return ['active', 'completed'].includes(journey?.status);
+  return !journey?.publicationStatus;
 }
 
 module.exports = {

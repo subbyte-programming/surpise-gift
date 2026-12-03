@@ -2349,7 +2349,8 @@ app.get('/api/admin/delivery-status', auth('admin'), async (req, res) => {
     summary: {
       total: journeys.length,
       published: deliveryJourneys.filter(journey => journey.published).length,
-      drafts: journeys.filter(journey => journey.publicationStatus === 'draft' || (!journey.publicationStatus && journey.status === 'draft')).length,
+      drafts: deliveryJourneys.filter(journey => !journey.published
+        && (journey.publicationStatus === 'draft' || (!journey.publicationStatus && journey.status === 'draft'))).length,
       activeQrs: invitationCounts.active || 0,
       cancelledQrs: invitationCounts.cancelled || 0,
       verifiedRecipients: new Set(sessions.map(session => String(session.recipient))).size

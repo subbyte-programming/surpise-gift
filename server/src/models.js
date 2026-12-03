@@ -172,7 +172,7 @@ const journeySchema = new Schema({
   coverImage: String,
   coverMedia: { type: Schema.Types.ObjectId, ref: 'MediaAsset' },
   theme: { type: Schema.Types.Mixed, default: {} },
-  publicationStatus: { type: String, enum: ['draft', 'published', 'unpublished', 'archived'], default: 'draft' },
+  publicationStatus: { type: String, enum: ['draft', 'published', 'unpublished', 'archived'] },
   recipientAssignments: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   journeyOrder: { type: Number, default: 0 },
   recipientName: { type: String, required: true },
