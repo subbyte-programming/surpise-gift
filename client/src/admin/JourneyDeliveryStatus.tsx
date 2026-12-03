@@ -29,6 +29,8 @@ export default function JourneyDeliveryStatus() {
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [confirmFixAll, setConfirmFixAll] = useState(false)
+  const [deleteTarget, setDeleteTarget] = useState<JourneyStatus | null>(null)
+  const [deleteConfirmation, setDeleteConfirmation] = useState('')
   const [busyJourney, setBusyJourney] = useState('')
   const [fixingAll, setFixingAll] = useState(false)
 
@@ -56,6 +58,39 @@ export default function JourneyDeliveryStatus() {
       await refresh()
     } catch (requestError: any) {
       setError(requestError.response?.data?.message || `Could not publish ${journey.title}.`)
+    } finally {
+      setBusyJourney('')
+    }
+  }
+
+  async function setJourneyStatus(journey: JourneyStatus, status: 'active' | 'paused') {
+    setBusyJourney(journey._id)
+    setError('')
+    setMessage('')
+    try {
+      await api.patch(`/admin/journey/${journey._id}/status`, { status })
+      setMessage(`${journey.title} ${status === 'paused' ? 'is paused' : 'is active again'}.`)
+      await refresh()
+    } catch (requestError: any) {
+      setError(requestError.response?.data?.message || `Could not ${status === 'paused' ? 'pause' : 'resume'} ${journey.title}.`)
+    } finally {
+      setBusyJourney('')
+    }
+  }
+
+  async function deleteJourney() {
+    if (!deleteTarget || deleteConfirmation.trim() !== deleteTarget.title) return
+    setBusyJourney(deleteTarget._id)
+    setError('')
+    setMessage('')
+    try {
+      await api.delete(`/admin/journeys/${deleteTarget._id}`)
+      setMessage(`${deleteTarget.title} and its chapters, invitations, progress, and private media were permanently deleted.`)
+      setDeleteTarget(null)
+      setDeleteConfirmation('')
+      await refresh()
+    } catch (requestError: any) {
+      setError(requestError.response?.data?.message || `Could not delete ${deleteTarget.title}.`)
     } finally {
       setBusyJourney('')
     }
@@ -98,7 +133,12 @@ export default function JourneyDeliveryStatus() {
     {!loading && data?.journeys.map(journey => <article className="delivery-journey-card" key={journey._id}>
       <div className="delivery-journey-heading">
         <div><span className="eyebrow">{journey.completed ? '🏆 COMPLETED JOURNEY' : journey.published ? 'LIVE JOURNEY' : journey.status === 'paused' ? 'PAUSED JOURNEY' : 'DRAFT JOURNEY'}</span><h2>{journey.title}</h2><p>{journey.chapterCount} chapter(s) · {journey.verifiedRecipientCount} verified recipient(s) · {journey.completedChapterCount} completed chapter(s)</p></div>
-        <Link className="qr-secondary-button" to={`/admin/qr?journeyId=${encodeURIComponent(journey._id)}`}>View its QRs</Link>
+        <div className="journey-admin-actions">
+          <Link className="qr-secondary-button" to={`/admin/qr?journeyId=${encodeURIComponent(journey._id)}`}>View its QRs</Link>
+          {journey.status === 'active' && <button className="qr-secondary-button" type="button" disabled={busyJourney === journey._id} onClick={() => void setJourneyStatus(journey, 'paused')}>{busyJourney === journey._id ? 'Saving…' : 'Pause journey'}</button>}
+          {journey.status === 'paused' && <button className="qr-secondary-button" type="button" disabled={busyJourney === journey._id} onClick={() => void setJourneyStatus(journey, 'active')}>{busyJourney === journey._id ? 'Saving…' : 'Resume journey'}</button>}
+          <button className="qr-danger-button" type="button" disabled={busyJourney === journey._id} onClick={() => { setDeleteTarget(journey); setDeleteConfirmation('') }}>Delete journey</button>
+        </div>
       </div>
       <ol className="delivery-pipeline" aria-label={`Delivery pipeline for ${journey.title}`}>
         {journey.pipeline.map((step, index) => {
@@ -125,5 +165,6 @@ export default function JourneyDeliveryStatus() {
     {!loading && !data?.journeys.length && <p className="qr-empty">No journeys yet. Create a journey in the admin studio first.</p>}
     {data?.journeys.length ? <ChapterUnlockAudit journeys={data.journeys.map(({ _id, title }) => ({ _id, title }))} /> : null}
     {confirmFixAll && <div className="qr-modal-backdrop" role="presentation"><section className="qr-confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="fix-all-heading"><span className="eyebrow">CONFIRM PUBLISHING</span><h2 id="fix-all-heading">Publish eligible drafts?</h2><p>This publishes every draft journey that has at least one chapter. Draft journeys without chapters will remain drafts. You can unpublish any journey later.</p><div className="qr-action-row"><button className="qr-secondary-button" type="button" onClick={() => setConfirmFixAll(false)} disabled={fixingAll}>Cancel</button><button className="qr-primary-button" type="button" onClick={() => void fixAllDrafts()} disabled={fixingAll}>{fixingAll ? 'Publishing…' : 'Publish eligible drafts'}</button></div></section></div>}
+    {deleteTarget && <div className="qr-modal-backdrop" role="presentation"><section className="qr-confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-journey-heading"><span className="eyebrow">PERMANENT DELETION</span><h2 id="delete-journey-heading">Delete “{deleteTarget.title}”?</h2><p>This permanently removes the journey, chapters, QR invitations, recipient progress, submissions, conversations, and private media from Cloudinary. Recipient user accounts remain. This action cannot be undone. Type the journey title to confirm.</p><label className="delete-journey-confirm-label">Journey title<input autoComplete="off" value={deleteConfirmation} onChange={event => setDeleteConfirmation(event.target.value)} /></label><div className="qr-action-row"><button className="qr-secondary-button" type="button" disabled={busyJourney === deleteTarget._id} onClick={() => { setDeleteTarget(null); setDeleteConfirmation('') }}>Keep journey</button><button className="qr-danger-button" type="button" disabled={busyJourney === deleteTarget._id || deleteConfirmation.trim() !== deleteTarget.title} onClick={() => void deleteJourney()}>{busyJourney === deleteTarget._id ? 'Deleting…' : 'Delete permanently'}</button></div></section></div>}
   </main>
 }

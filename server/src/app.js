@@ -1875,6 +1875,75 @@ app.patch('/api/admin/journey/:journeyId/status', auth('admin'), async (req, res
   res.json(journey);
 });
 
+app.delete('/api/admin/journeys/:journeyId', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Journey deletion requires MongoDB' });
+  if (!validObjectId(req.params.journeyId)) return res.status(400).json({ message: 'Journey ID is invalid' });
+  const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id });
+  if (!journey) return res.status(404).json({ message: 'Journey not found' });
+
+  const mediaAssets = await MediaAsset.find({ journey: journey._id }).select('cloudinaryPublicId resourceType').lean();
+  if (mediaAssets.length) {
+    if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+      return res.status(503).json({ message: 'Cloudinary credentials are required to safely delete this journey and its media' });
+    }
+    cloudinary.config({
+      cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+      api_key: process.env.CLOUDINARY_API_KEY,
+      api_secret: process.env.CLOUDINARY_API_SECRET
+    });
+    const cleanupFailures = [];
+    for (const asset of mediaAssets) {
+      try {
+        const result = await cloudinary.uploader.destroy(asset.cloudinaryPublicId, {
+          resource_type: asset.resourceType,
+          type: 'authenticated',
+          invalidate: true
+        });
+        if (!['ok', 'not found'].includes(result?.result)) cleanupFailures.push(asset._id);
+      } catch {
+        cleanupFailures.push(asset._id);
+      }
+    }
+    if (cleanupFailures.length) {
+      return res.status(502).json({
+        message: 'Some private media could not be deleted. No journey records were removed; retry after checking Cloudinary.',
+        failedMediaCount: cleanupFailures.length
+      });
+    }
+  }
+
+  const session = await mongoose.startSession();
+  let journeyStillOwned = false;
+  try {
+    await session.withTransaction(async () => {
+      const currentJourney = await Journey.findOne({ _id: journey._id, admin: req.user.id }).session(session);
+      if (!currentJourney) return;
+      journeyStillOwned = true;
+      await GiftDiscovery.deleteMany({ journey: journey._id }).session(session);
+      await GiftHunt.deleteMany({ journey: journey._id }).session(session);
+      await ChapterUnlockException.deleteMany({ journeyId: journey._id }).session(session);
+      await HelpConversation.deleteMany({ journey: journey._id }).session(session);
+      await JourneySession.deleteMany({ journey: journey._id }).session(session);
+      await JourneyProgress.deleteMany({ journey: journey._id }).session(session);
+      await ChapterProgress.deleteMany({ journey: journey._id }).session(session);
+      await LetterProgress.deleteMany({ journey: journey._id }).session(session);
+      await QuizAttempt.deleteMany({ journey: journey._id }).session(session);
+      await FamilyParticipant.deleteMany({ journey: journey._id }).session(session);
+      await MediaAsset.deleteMany({ journey: journey._id }).session(session);
+      await Submission.deleteMany({ journey: journey._id }).session(session);
+      await QRInvitation.deleteMany({ journey: journey._id }).session(session);
+      await Notification.deleteMany({ journey: journey._id }).session(session);
+      await FinalFilm.deleteMany({ journey: journey._id }).session(session);
+      await Stage.deleteMany({ journey: journey._id }).session(session);
+      await Journey.deleteOne({ _id: journey._id, admin: req.user.id }).session(session);
+    });
+  } finally {
+    await session.endSession();
+  }
+  if (!journeyStillOwned) return res.status(404).json({ message: 'Journey not found' });
+  return res.json({ deleted: true, journeyId: String(journey._id), mediaDeleted: mediaAssets.length });
+});
+
 app.patch('/api/admin/journey/:journeyId', auth('admin'), async (req, res) => {
   const { title, recipientName, recipientEmail, minimumParticipants, welcomeVideo, subtitle, description, coverImage, theme, recipientAssignments, estimatedMinutes } = req.body || {};
   const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id });

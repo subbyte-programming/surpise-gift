@@ -4,8 +4,9 @@ import { api } from '../api'
 import ChapterUnlockAudit from './ChapterUnlockAudit'
 import QrGenerateModal from './QrGenerateModal'
 import RecipientPreviewModal from './RecipientPreviewModal'
+import { createInvitationCardSvg, downloadInvitationCardPng } from './qr-utils'
 
-type JourneyOption = { _id: string; title: string; status: string; publicationStatus?: string }
+type JourneyOption = { _id: string; title: string; recipientName?: string; status: string; publicationStatus?: string }
 type Invitation = {
   _id: string
   journey?: JourneyOption | string
@@ -26,7 +27,7 @@ type Invitation = {
   verifiedRecipient?: { name?: string } | string
 }
 
-type PrivateCodeResult = { label: string; code: string }
+type PrivateCodeResult = { id: string; label: string; code: string; cardSvg: string }
 
 function getInvitationStatus(invitation: Invitation) {
   if (invitation.status === 'cancelled' || invitation.status === 'revoked') return 'cancelled'
@@ -132,7 +133,7 @@ export default function QrManager() {
     }
     try {
       await navigator.clipboard.writeText(invitation.qrUrl)
-      setMessage('QR link copied. Share any private access code separately.')
+      setMessage('QR link copied. The private code is printed on the floral card.')
     } catch {
       setMessage('Clipboard access is unavailable. Use Preview QR and copy its invitation address manually.')
     }
@@ -160,9 +161,19 @@ export default function QrManager() {
     setError('')
     try {
       const { data } = await api.post(`/admin/invitations/${resetCodeTarget._id}/verification-code/reset`)
+      const journey = typeof resetCodeTarget.journey === 'string' ? null : resetCodeTarget.journey
       setPrivateCodeResult({
+        id: resetCodeTarget._id,
         label: resetCodeTarget.label || (typeof resetCodeTarget.journey === 'string' ? 'Journey invitation' : resetCodeTarget.journey?.title || 'Journey invitation'),
-        code: data.verificationCode
+        code: data.verificationCode,
+        cardSvg: createInvitationCardSvg({
+          recipientName: journey?.recipientName?.trim() || 'Arisha',
+          headline: 'Heyy beautiful 😍',
+          message: 'Ye apke liye',
+          printedDate: '01.01.2027',
+          qrPng: resetCodeTarget.qrDataUrl || '',
+          verificationCode: data.verificationCode
+        })
       })
       setResetCodeTarget(null)
     } catch (requestError: any) {
@@ -176,7 +187,7 @@ export default function QrManager() {
     if (!privateCodeResult) return
     try {
       await navigator.clipboard.writeText(privateCodeResult.code)
-      setMessage('New private code copied. Send it separately from the QR link.')
+      setMessage('New private code copied. It is also printed on the updated floral invitation card.')
       setPrivateCodeResult(null)
     } catch {
       setError('Clipboard access is unavailable. Select and copy the code manually before closing this dialog.')
@@ -231,9 +242,9 @@ export default function QrManager() {
     {journeys.length ? <ChapterUnlockAudit journeys={journeys.map(({ _id, title }) => ({ _id, title }))} /> : null}
     {generateOpen && <QrGenerateModal journeys={journeys} initialJourneyId={generationContext.journeyId || journeyId} initialChapterId={generationContext.chapterId} onClose={() => setGenerateOpen(false)} onCreated={() => void refresh()} />}
     {previewTarget && <RecipientPreviewModal journeyId={getJourneyId(previewTarget)} chapterId={typeof previewTarget.chapterId === 'string' ? previewTarget.chapterId : previewTarget.chapterId?._id} bypassSequentialUnlock={previewTarget.bypassSequentialUnlock} onClose={() => setPreviewTarget(null)} />}
-    {qrTarget?.qrDataUrl && <div className="qr-modal-backdrop" role="presentation"><section className="qr-image-preview-modal" role="dialog" aria-modal="true" aria-label="QR code preview"><button className="qr-modal-close" type="button" onClick={() => setQrTarget(null)} aria-label="Close QR preview">×</button><h2>{qrTarget.label || 'Invitation QR'}</h2><img src={qrTarget.qrDataUrl} alt="Invitation QR code" /><p>Private link — share the access code separately.</p><button className="qr-primary-button" type="button" onClick={() => setQrTarget(null)}>Close preview</button></section></div>}
-    {resetCodeTarget && <div className="qr-modal-backdrop" role="presentation"><section className="qr-confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="reset-code-heading"><span className="eyebrow">PRIVATE INVITATION</span><h2 id="reset-code-heading">Reset the private code?</h2><p>The old code will stop working immediately. The QR image and invitation link will stay the same. The replacement code will be shown once; share it separately from the QR.</p><div className="qr-action-row"><button className="qr-secondary-button" type="button" disabled={busyResetCode} onClick={() => setResetCodeTarget(null)}>Keep current code</button><button className="qr-primary-button" type="button" disabled={busyResetCode} onClick={() => void resetPrivateCode()}>{busyResetCode ? 'Resetting…' : 'Reset private code'}</button></div></section></div>}
-    {privateCodeResult && <div className="qr-modal-backdrop" role="presentation"><section className="qr-image-preview-modal" role="dialog" aria-modal="true" aria-labelledby="private-code-heading"><button className="qr-modal-close" type="button" onClick={() => setPrivateCodeResult(null)} aria-label="Close private code">×</button><span className="eyebrow">NEW CODE · SHOWN ONCE</span><h2 id="private-code-heading">{privateCodeResult.label}</h2><p>The previous code is no longer valid. Copy this new code now and send it separately from the QR invitation.</p><label className="qr-code-label">Private access code<input readOnly value={privateCodeResult.code} onFocus={event => event.currentTarget.select()} /></label><div className="qr-action-row"><button className="qr-secondary-button" type="button" onClick={() => setPrivateCodeResult(null)}>Close</button><button className="qr-primary-button" type="button" onClick={() => void copyPrivateCode()}>Copy code</button></div></section></div>}
+    {qrTarget?.qrDataUrl && <div className="qr-modal-backdrop" role="presentation"><section className="qr-image-preview-modal" role="dialog" aria-modal="true" aria-label="QR code preview"><button className="qr-modal-close" type="button" onClick={() => setQrTarget(null)} aria-label="Close QR preview">×</button><h2>{qrTarget.label || 'Invitation QR'}</h2><img src={qrTarget.qrDataUrl} alt="Invitation QR code" /><p>This QR is included on the floral invitation card with its private access code.</p><button className="qr-primary-button" type="button" onClick={() => setQrTarget(null)}>Close preview</button></section></div>}
+    {resetCodeTarget && <div className="qr-modal-backdrop" role="presentation"><section className="qr-confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="reset-code-heading"><span className="eyebrow">PRIVATE INVITATION</span><h2 id="reset-code-heading">Reset the private code?</h2><p>The old code will stop working immediately. The QR link will stay the same. We’ll show the new code and generate an updated printable card containing both. Anyone holding that card can use this invitation, so keep it private.</p><div className="qr-action-row"><button className="qr-secondary-button" type="button" disabled={busyResetCode} onClick={() => setResetCodeTarget(null)}>Keep current code</button><button className="qr-primary-button" type="button" disabled={busyResetCode} onClick={() => void resetPrivateCode()}>{busyResetCode ? 'Resetting…' : 'Reset private code'}</button></div></section></div>}
+    {privateCodeResult && <div className="qr-modal-backdrop" role="presentation"><section className="qr-image-preview-modal" role="dialog" aria-modal="true" aria-labelledby="private-code-heading"><button className="qr-modal-close" type="button" onClick={() => setPrivateCodeResult(null)} aria-label="Close private code">×</button><span className="eyebrow">UPDATED INVITATION CARD</span><h2 id="private-code-heading">{privateCodeResult.label}</h2><img className="qr-invitation-card-preview" src={privateCodeResult.cardSvg} alt="Updated floral invitation card with QR and private access code" /><label className="qr-code-label">Private access code<input readOnly value={privateCodeResult.code} onFocus={event => event.currentTarget.select()} /></label><div className="qr-action-row"><button className="qr-secondary-button" type="button" onClick={() => downloadInvitationCardPng(privateCodeResult.cardSvg, `invitation-${privateCodeResult.id}.png`, setMessage)}>Download card PNG</button><a className="qr-secondary-button" href={privateCodeResult.cardSvg} download={`invitation-${privateCodeResult.id}.svg`}>Download SVG</a><button className="qr-secondary-button" type="button" onClick={() => setPrivateCodeResult(null)}>Close</button><button className="qr-primary-button" type="button" onClick={() => void copyPrivateCode()}>Copy code</button></div><p>Keep this card private: both the QR invitation and its verification code are printed on it.</p></section></div>}
     {cancelTarget && <div className="qr-modal-backdrop" role="presentation"><section className="qr-confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="cancel-invitation-heading"><span className="eyebrow">INVITATION CONTROL</span><h2 id="cancel-invitation-heading">Cancel this QR code?</h2><p>Arisha will no longer be able to use it. You can generate a new one anytime.</p><div className="qr-action-row"><button className="qr-secondary-button" type="button" disabled={busyCancel} onClick={() => setCancelTarget(null)}>Keep QR active</button><button className="qr-danger-button" type="button" disabled={busyCancel} onClick={() => void cancelInvitation()}>{busyCancel ? 'Cancelling…' : 'Cancel Invitation'}</button></div></section></div>}
   </main>
 }

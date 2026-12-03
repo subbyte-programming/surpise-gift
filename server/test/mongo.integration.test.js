@@ -49,13 +49,14 @@ test('production journey flow persists private content and approval in Atlas', {
 
   const app = require('../src/app');
   const { processNextPasswordResetJob } = require('../src/password-reset-queue');
-  const { User, Journey, Stage, StageTemplate, QRInvitation, ChapterUnlockException, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
+  const { User, Journey, JourneyProgress, ChapterProgress, Stage, StageTemplate, QRInvitation, ChapterUnlockException, Submission, Notification, HelpConversation, LetterProgress, QuizAttempt, FamilyParticipant, MediaAsset, FinalFilm, JourneySession, GiftHunt, GiftDiscovery, PasswordResetMailJob } = require('../src/models');
   const adminEmail = `integration-admin-${crypto.randomUUID()}@example.invalid`;
   const recipientEmail = `integration-recipient-${crypto.randomUUID()}@example.invalid`;
   let adminId;
   let createdAdminId;
   let recipientId;
   let journeyId;
+  let deleteJourneyId;
   let adminNotificationIdsBefore = [];
   let adminNotificationSnapshotTaken = false;
   let testSentinelNotificationId;
@@ -134,6 +135,13 @@ test('production journey flow persists private content and approval in Atlas', {
     response = await request(app).patch(`/api/admin/journey/${journeyId}/status`).set(adminHeaders).send({ status: 'active' });
     assert.equal(response.status, 200);
     assert.equal(response.body.publicationStatus, 'published');
+    response = await request(app).patch(`/api/admin/journey/${journeyId}/status`).set(adminHeaders).send({ status: 'paused' });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.status, 'paused');
+    assert.equal(response.body.publicationStatus, 'published');
+    response = await request(app).patch(`/api/admin/journey/${journeyId}/status`).set(adminHeaders).send({ status: 'active' });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.status, 'active');
     response = await request(app).post('/api/admin/qr').set(adminHeaders)
       .send({ journeyId, verificationCode: 'test-private-code-456' });
     assert.equal(response.status, 409);
@@ -1303,8 +1311,123 @@ test('production journey flow persists private content and approval in Atlas', {
 
     const replay = await request(app).post(`/api/invitations/${invitationToken}/scan`).set('X-Forwarded-For', '198.51.100.14');
     assert.equal(replay.status, 409);
+
+    const journeyForDeletion = await Journey.create({
+      title: 'Journey Deletion Integration Test',
+      recipientName: 'Test Recipient',
+      admin: adminId,
+      status: 'active',
+      publicationStatus: 'published'
+    });
+    deleteJourneyId = journeyForDeletion._id;
+    const deletionStage = await Stage.create({
+      journey: deleteJourneyId,
+      number: 1,
+      title: 'Deletion test chapter',
+      status: 'active'
+    });
+    const deletionQr = await QRInvitation.create({
+      journey: deleteJourneyId,
+      tokenHash: crypto.createHash('sha256').update(crypto.randomUUID()).digest('hex'),
+      verificationCodeHash: crypto.createHash('sha256').update(crypto.randomUUID()).digest('hex')
+    });
+    const deletionMedia = await MediaAsset.create({
+      journey: deleteJourneyId,
+      stage: deletionStage._id,
+      owner: adminId,
+      cloudinaryPublicId: `integration/delete-${crypto.randomUUID()}`,
+      resourceType: 'image',
+      purpose: 'memory'
+    });
+    const deletionGiftHunt = await GiftHunt.create({ journey: deleteJourneyId, admin: adminId });
+    const deletionGiftId = new mongoose.Types.ObjectId();
+    await Promise.all([
+      JourneyProgress.create({ journey: deleteJourneyId, recipient: recipientId }),
+      ChapterProgress.create({ journey: deleteJourneyId, chapter: deletionStage._id, recipient: recipientId }),
+      ChapterUnlockException.create({
+        recipientId, journeyId: deleteJourneyId, chapterId: deletionStage._id,
+        invitationId: deletionQr._id, expiresAt: new Date(Date.now() + 60_000)
+      }),
+      Submission.create({ journey: deleteJourneyId, stage: deletionStage._id, recipient: recipientId }),
+      Notification.create({ user: adminId, title: 'Deletion test notification', journey: deleteJourneyId, stage: deletionStage._id }),
+      HelpConversation.create({ journey: deleteJourneyId, recipient: recipientId }),
+      LetterProgress.create({ journey: deleteJourneyId, stage: deletionStage._id, recipient: recipientId }),
+      QuizAttempt.create({ journey: deleteJourneyId, stage: deletionStage._id, recipient: recipientId }),
+      FamilyParticipant.create({
+        journey: deleteJourneyId, stage: deletionStage._id, name: 'Delete Test',
+        normalizedName: 'delete test', consentConfirmed: true
+      }),
+      FinalFilm.create({ journey: deleteJourneyId }),
+      JourneySession.create({ journey: deleteJourneyId, recipient: recipientId }),
+      GiftDiscovery.create({
+        hunt: deletionGiftHunt._id, journey: deleteJourneyId, giftId: deletionGiftId,
+        recipient: recipientId, status: 'discovered', confirmedAt: new Date()
+      })
+    ]);
+    const originalCloudinaryDestroy = cloudinary.uploader.destroy;
+    let cloudinaryDeleteCount = 0;
+    cloudinary.uploader.destroy = async (publicId, options) => {
+      assert.equal(publicId, deletionMedia.cloudinaryPublicId);
+      assert.deepEqual(options, { resource_type: 'image', type: 'authenticated', invalidate: true });
+      cloudinaryDeleteCount += 1;
+      return { result: 'ok' };
+    };
+    let deletedJourney;
+    try {
+      deletedJourney = await request(app).delete(`/api/admin/journeys/${deleteJourneyId}`).set(adminHeaders);
+    } finally {
+      cloudinary.uploader.destroy = originalCloudinaryDestroy;
+    }
+    assert.equal(deletedJourney.status, 200);
+    assert.equal(deletedJourney.body.deleted, true);
+    assert.equal(deletedJourney.body.mediaDeleted, 1);
+    assert.equal(cloudinaryDeleteCount, 1);
+    const deletionCounts = await Promise.all([
+      Journey.countDocuments({ _id: deleteJourneyId }),
+      Stage.countDocuments({ journey: deleteJourneyId }),
+      JourneyProgress.countDocuments({ journey: deleteJourneyId }),
+      ChapterProgress.countDocuments({ journey: deleteJourneyId }),
+      QRInvitation.countDocuments({ journey: deleteJourneyId }),
+      ChapterUnlockException.countDocuments({ journeyId: deleteJourneyId }),
+      Submission.countDocuments({ journey: deleteJourneyId }),
+      Notification.countDocuments({ journey: deleteJourneyId }),
+      HelpConversation.countDocuments({ journey: deleteJourneyId }),
+      LetterProgress.countDocuments({ journey: deleteJourneyId }),
+      QuizAttempt.countDocuments({ journey: deleteJourneyId }),
+      FamilyParticipant.countDocuments({ journey: deleteJourneyId }),
+      MediaAsset.countDocuments({ journey: deleteJourneyId }),
+      FinalFilm.countDocuments({ journey: deleteJourneyId }),
+      JourneySession.countDocuments({ journey: deleteJourneyId }),
+      GiftHunt.countDocuments({ journey: deleteJourneyId }),
+      GiftDiscovery.countDocuments({ journey: deleteJourneyId })
+    ]);
+    assert.deepEqual(deletionCounts, Array(deletionCounts.length).fill(0));
+    const deletedAgain = await request(app).delete(`/api/admin/journeys/${deleteJourneyId}`).set(adminHeaders);
+    assert.equal(deletedAgain.status, 404);
+
     console.log('Atlas integration: journey, privacy-safe gift hunt, hidden clues, manual unlock, proof, review/resubmission, final reveal and cleanup passed.');
   } finally {
+    if (deleteJourneyId) {
+      await Promise.all([
+        GiftDiscovery.deleteMany({ journey: deleteJourneyId }),
+        GiftHunt.deleteMany({ journey: deleteJourneyId }),
+        ChapterUnlockException.deleteMany({ journeyId: deleteJourneyId }),
+        HelpConversation.deleteMany({ journey: deleteJourneyId }),
+        JourneySession.deleteMany({ journey: deleteJourneyId }),
+        JourneyProgress.deleteMany({ journey: deleteJourneyId }),
+        ChapterProgress.deleteMany({ journey: deleteJourneyId }),
+        LetterProgress.deleteMany({ journey: deleteJourneyId }),
+        QuizAttempt.deleteMany({ journey: deleteJourneyId }),
+        FamilyParticipant.deleteMany({ journey: deleteJourneyId }),
+        MediaAsset.deleteMany({ journey: deleteJourneyId }),
+        Submission.deleteMany({ journey: deleteJourneyId }),
+        QRInvitation.deleteMany({ journey: deleteJourneyId }),
+        Notification.deleteMany({ journey: deleteJourneyId }),
+        FinalFilm.deleteMany({ journey: deleteJourneyId }),
+        Stage.deleteMany({ journey: deleteJourneyId }),
+        Journey.deleteOne({ _id: deleteJourneyId })
+      ]);
+    }
     if (journeyId) {
       await Promise.all([
         StageTemplate.deleteMany({ _id: { $in: stageTemplateIds } }),

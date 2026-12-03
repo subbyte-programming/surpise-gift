@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { api } from '../api'
-import { createInvitationCardSvg } from './qr-utils'
+import { createInvitationCardSvg, downloadInvitationCardPng } from './qr-utils'
 
 type JourneyOption = { _id: string; title: string; recipientName?: string; status: string; publicationStatus?: string }
 type ChapterOption = { _id: string; title: string; number: number; status: string }
@@ -103,7 +103,8 @@ export default function QrGenerateModal({
           headline: 'Heyy beautiful 😍',
           message: 'Ye apke liye',
           printedDate: '01.01.2027',
-          qrPng: data.qrDataUrl
+          qrPng: data.qrDataUrl,
+          verificationCode: data.verificationCode
         })
       })
       onCreated()
@@ -123,36 +124,6 @@ export default function QrGenerateModal({
     }
   }
 
-  function downloadInvitationCardPng() {
-    if (!result) return
-    const image = document.createElement('img')
-    image.onload = () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = 1200
-      canvas.height = 600
-      const context = canvas.getContext('2d')
-      if (!context) {
-        setError('The card PNG could not be rendered in this browser. Download the card SVG instead.')
-        return
-      }
-      context.drawImage(image, 0, 0, canvas.width, canvas.height)
-      canvas.toBlob(blob => {
-        if (!blob) {
-          setError('The card PNG could not be exported. Download the card SVG instead.')
-          return
-        }
-        const url = URL.createObjectURL(blob)
-        const link = document.createElement('a')
-        link.href = url
-        link.download = `journey-invitation-${result.invitationId}.png`
-        link.click()
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      }, 'image/png')
-    }
-    image.onerror = () => setError('The invitation card could not be rendered. Download the card SVG instead.')
-    image.src = result.invitationCardSvg
-  }
-
   const selectedChapter = chapters.find(chapter => chapter._id === result?.chapterId)
 
   return <div className="qr-modal-backdrop" role="presentation">
@@ -161,7 +132,7 @@ export default function QrGenerateModal({
       {result ? <>
         <span className="eyebrow">PRIVATE INVITATION CREATED</span>
         <h2 id="qr-generate-heading">Your QR is ready</h2>
-        <p className="qr-help">Your floral invitation card is ready. The private code is shown separately and is never printed on the card.</p>
+        <p className="qr-help">The floral card includes both the QR and private code. Anyone with the card can use this invitation, so keep it private.</p>
         <img className="qr-invitation-card-preview" src={result.invitationCardSvg} alt="Floral New Year invitation card with a QR code" />
         <dl className="qr-result-details">
           <div><dt>Level</dt><dd>{result.level === 'chapter' ? `Chapter · ${selectedChapter?.title || 'Selected chapter'}` : 'Journey'}</dd></div>
@@ -169,15 +140,15 @@ export default function QrGenerateModal({
         </dl>
         <label className="qr-code-label">Private access code<input readOnly value={result.verificationCode} onFocus={event => event.currentTarget.select()} /></label>
         <div className="qr-action-row">
-          <button type="button" className="qr-secondary-button" onClick={() => void copy(result.qrUrl, 'QR link copied. Share the private access code separately.')}>Copy link</button>
-          <button type="button" className="qr-secondary-button" onClick={() => void copy(result.verificationCode, 'Private code copied. Send it separately from the QR link.')}>Copy code</button>
-          <button type="button" className="qr-secondary-button" onClick={downloadInvitationCardPng}>Download card PNG</button>
+          <button type="button" className="qr-secondary-button" onClick={() => void copy(result.qrUrl, 'Invitation link copied. The private code is printed on the card.')}>Copy link</button>
+          <button type="button" className="qr-secondary-button" onClick={() => void copy(result.verificationCode, 'Private code copied. It is also printed on the invitation card.')}>Copy code</button>
+          <button type="button" className="qr-secondary-button" onClick={() => downloadInvitationCardPng(result.invitationCardSvg, `journey-invitation-${result.invitationId}.png`, setError)}>Download card PNG</button>
           <a className="qr-secondary-button" href={result.invitationCardSvg} download={`journey-invitation-${result.invitationId}.svg`}>Download card</a>
           <a className="qr-secondary-button" href={result.qrDataUrl} download={`journey-qr-${result.invitationId}.png`}>Download QR</a>
         </div>
         <div className="qr-action-row">
-          <a className="qr-share-link" href={`https://wa.me/?text=${encodeURIComponent(`A private surprise is waiting for you: ${result.qrUrl}`)}`} target="_blank" rel="noreferrer">Share QR link on WhatsApp</a>
-          <a className="qr-share-link" href={`mailto:?subject=${encodeURIComponent('A private journey invitation')}&body=${encodeURIComponent(`Open your invitation: ${result.qrUrl}\nI will send the private access code separately.`)}`}>Prepare email</a>
+          <a className="qr-share-link" href={`https://wa.me/?text=${encodeURIComponent(`A private surprise is waiting for you: ${result.qrUrl}`)}`} target="_blank" rel="noreferrer">Share invitation link on WhatsApp</a>
+          <a className="qr-share-link" href={`mailto:?subject=${encodeURIComponent('A private journey invitation')}&body=${encodeURIComponent(`Open your invitation: ${result.qrUrl}\nThe private code is printed on the invitation card. Please keep it private.`)}`}>Prepare email</a>
         </div>
         {error && <p className="qr-notice" role="status">{error}</p>}
         <a className="qr-preview-link" href={`${result.qrUrl}?preview=1`} target="_blank" rel="noreferrer">Preview invitation page without claiming it</a>

@@ -81,6 +81,7 @@ test('admin QR workflow routes require an admin session', async () => {
     request(app).get('/api/admin/audit/chapter-unlocks'),
     request(app).post('/api/admin/journeys/507f1f77bcf86cd799439011/invitations'),
     request(app).post('/api/admin/journeys/507f1f77bcf86cd799439011/chapters/507f1f77bcf86cd799439012/invitations'),
+    request(app).delete('/api/admin/journeys/507f1f77bcf86cd799439011'),
     request(app).patch('/api/admin/invitations/507f1f77bcf86cd799439013/cancel'),
     request(app).post('/api/admin/invitations/507f1f77bcf86cd799439013/verification-code/reset'),
     request(app).post('/api/admin/journeys/publish-drafts')

@@ -5,6 +5,35 @@ export function generateStrongPrivateCode() {
   return Array.from(randomValues, value => alphabet[value & 31]).join('')
 }
 
+export function downloadInvitationCardPng(cardSvg: string, fileName: string, onMessage: (message: string) => void) {
+  const image = document.createElement('img')
+  image.onload = () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 1200
+    canvas.height = 600
+    const context = canvas.getContext('2d')
+    if (!context) {
+      onMessage('The card PNG could not be rendered in this browser. Download the card SVG instead.')
+      return
+    }
+    context.drawImage(image, 0, 0, canvas.width, canvas.height)
+    canvas.toBlob(blob => {
+      if (!blob) {
+        onMessage('The card PNG could not be exported. Download the card SVG instead.')
+        return
+      }
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = fileName
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }, 'image/png')
+  }
+  image.onerror = () => onMessage('The invitation card could not be rendered. Download the card SVG instead.')
+  image.src = cardSvg
+}
+
 function escapeXml(value: string) {
   return value.replace(/[&<>"']/g, character => ({
     '&': '&amp;',
@@ -15,18 +44,22 @@ function escapeXml(value: string) {
   })[character] || character)
 }
 
-export function createInvitationCardSvg({ recipientName, headline, message, printedDate, qrPng }: {
+export function createInvitationCardSvg({ recipientName, headline, message, printedDate, qrPng, verificationCode }: {
   recipientName: string
   headline: string
   message: string
   printedDate: string
   qrPng: string
+  verificationCode?: string
 }) {
   const safeName = escapeXml(recipientName)
   const safeHeadline = escapeXml(headline)
   const safeMessage = escapeXml(message)
   const safeDate = escapeXml(printedDate)
   const safeQr = escapeXml(qrPng)
+  const codeGroups = verificationCode?.match(/.{1,4}/g) || []
+  const safeCodeLineOne = escapeXml(codeGroups.slice(0, 4).join(' '))
+  const safeCodeLineTwo = escapeXml(codeGroups.slice(4, 8).join(' '))
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600">
     <rect width="1200" height="600" rx="34" fill="#fbf8f0"/>
     <rect x="14" y="14" width="1172" height="572" rx="27" fill="none" stroke="#d7c49b" stroke-width="2"/>
@@ -58,8 +91,11 @@ export function createInvitationCardSvg({ recipientName, headline, message, prin
     <path d="M963 162 C975 148 991 157 991 169 C991 157 1007 148 1019 162 C1032 178 1008 193 991 205 C974 193 950 178 963 162Z" fill="none" stroke="#b59862" stroke-width="2"/>
     <rect x="920" y="225" width="210" height="210" rx="8" fill="#fff" stroke="#bca477" stroke-width="2"/>
     <image href="${safeQr}" x="930" y="235" width="190" height="190" preserveAspectRatio="xMidYMid meet"/>
-    <path d="M960 474 C988 490 1018 490 1046 474" fill="none" stroke="#bca477" stroke-width="2"/>
-    <text x="1003" y="519" text-anchor="middle" fill="#8a7651" font-family="Georgia,serif" font-size="16">A little surprise awaits</text>
+    ${verificationCode ? `<text x="1025" y="462" text-anchor="middle" fill="#8a7651" font-family="Arial,sans-serif" font-size="10" letter-spacing="1.5">PRIVATE ACCESS CODE</text>
+    <text x="1025" y="480" text-anchor="middle" fill="#594936" font-family="monospace" font-size="14">${safeCodeLineOne}</text>
+    <text x="1025" y="499" text-anchor="middle" fill="#594936" font-family="monospace" font-size="14">${safeCodeLineTwo}</text>` : ''}
+    <path d="M960 518 C988 532 1018 532 1046 518" fill="none" stroke="#bca477" stroke-width="2"/>
+    <text x="1003" y="552" text-anchor="middle" fill="#8a7651" font-family="Georgia,serif" font-size="15">A little surprise awaits</text>
   </svg>`
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
 }
