@@ -31,7 +31,12 @@ function blockSatisfied(block: ChapterBlock, draft: any) {
   if (block.type === 'quiz' || block.type === 'interactive_quiz') {
     return Boolean(draft?.answer || draft?.selected?.length)
   }
-  if (block.type === 'question_answer' || block.type === 'romantic_letter' || block.type === 'letter') {
+  if (block.type === 'romantic_letter' || block.type === 'letter') {
+    if (block.body?.trim()) return true
+    const minimum = Number(block.config?.minimumLength || 1)
+    return String(draft?.text || '').trim().length >= minimum
+  }
+  if (block.type === 'question_answer') {
     const minimum = Number(block.config?.minimumLength || 1)
     return String(draft?.text || '').trim().length >= minimum
   }

@@ -2739,6 +2739,10 @@ function chapterBlocksForStage(stage) {
   return [{ id: 'completion', type: 'completion_screen', title: 'A beautiful moment', body: stage.completionMessage || '', required: false, optional: true, config: {}, ratingSettings: {} }];
 }
 
+function chapterBlockRequiresResponse(block) {
+  return !(['letter', 'romantic_letter'].includes(block.type) && Boolean(block.body?.trim()));
+}
+
 async function authorizeChapterRequest(req, res) {
   if (!process.env.MONGODB_URI) {
     res.status(503).json({ message: 'Chapter progress requires MongoDB' });
@@ -2921,10 +2925,10 @@ app.post('/api/recipient/journeys/:journeyId/chapters/:chapterId/blocks/:blockId
     }
   }
   const draft = progress?.draftResponses?.[req.params.blockId] || req.body?.draft || {};
-  if ((block.required || block.config?.required) && typeof draft === 'object' && Object.keys(draft).length === 0) {
+  if ((block.required || block.config?.required) && chapterBlockRequiresResponse(block) && typeof draft === 'object' && Object.keys(draft).length === 0) {
     return res.status(400).json({ message: 'Complete this little moment before continuing.' });
   }
-  if ((block.required || block.config?.required) && typeof draft === 'string' && !draft.trim()) {
+  if ((block.required || block.config?.required) && chapterBlockRequiresResponse(block) && typeof draft === 'string' && !draft.trim()) {
     return res.status(400).json({ message: 'Add a little response before continuing.' });
   }
   const now = new Date();
@@ -4515,4 +4519,5 @@ app.use((err, req, res, next) => {
 
 app.locals.stageForResponse = stageForResponse;
 app.locals.validateStageConfig = validateStageConfig;
+app.locals.chapterBlockRequiresResponse = chapterBlockRequiresResponse;
 module.exports = app;

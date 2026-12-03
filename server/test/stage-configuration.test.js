@@ -174,6 +174,17 @@ test('chapter block IDs are stable and duplicate IDs are rejected', async () => 
   assert.equal(await app.locals.validateStageConfig(validConfig), null);
 });
 
+test('content-only letter blocks can be completed without a recipient response', () => {
+  assert.equal(app.locals.chapterBlockRequiresResponse({
+    type: 'romantic_letter',
+    body: 'A note from the creator.'
+  }), false);
+  assert.equal(app.locals.chapterBlockRequiresResponse({
+    type: 'letter',
+    body: '   '
+  }), true);
+});
+
 test('invalid stage types, experience values, and malformed question IDs fail validation', async () => {
   const invalidType = new Stage({ journey: journeyId, number: 1, title: 'Bad', type: 'unsupported' });
   await assert.rejects(invalidType.validate(), /type/);
