@@ -215,9 +215,10 @@ export default function QrManager() {
       const recipient = typeof invitation.verifiedRecipient === 'string' ? '' : invitation.verifiedRecipient?.name || ''
       const canCancel = invitationStatus === 'active'
       return <article className="qr-invitation-card" id={`notification-target-${invitation._id}`} key={invitation._id}>
-        <div className="qr-card-image-wrap">{invitation.qrDataUrl ? <img src={invitation.qrDataUrl} alt={`QR code for ${invitation.label || journeyName}`} /> : <div className="qr-image-placeholder">QR preview<br />unavailable</div>}</div>
+        <div className="qr-card-image-wrap">{invitation.qrDataUrl ? <img src={invitation.qrDataUrl} alt={`QR code for ${invitation.label || journeyName}`} /> : <div className="qr-image-placeholder"><span aria-hidden="true">✿</span><b>Legacy QR</b><small>Replacement needed</small></div>}</div>
         <div className="qr-card-content">
           <div className="qr-card-title-row"><h2>{invitation.label || journeyName}</h2><span className={`qr-status-badge ${invitationStatus}`}>{invitationStatus === 'active' ? 'Ready to Scan' : invitationStatus === 'used' ? 'Already Scanned' : invitationStatus === 'cancelled' ? 'Cancelled' : 'Expired'}</span></div>
+          {!invitation.qrDataUrl && <div className="qr-legacy-invitation-notice"><span className="eyebrow">LEGACY INVITATION</span><p>This saved QR image and private code cannot be recovered. Generate a replacement to get a new QR and printable floral card with a fresh code.</p><button className="qr-primary-button" type="button" onClick={() => createReplacementQr(invitation)}>Generate new QR + printable card</button></div>}
           <div className="qr-card-meta"><span className={`qr-level-badge ${invitation.level || 'journey'}`}>{invitation.level === 'chapter' ? 'CHAPTER QR' : 'JOURNEY QR'}</span><b>{journeyName}{chapter ? ` · Ch. ${chapter.number} ${chapter.title}` : ''}</b></div>
           <dl className="qr-card-details">
             <div><dt>Created</dt><dd>{invitation.createdAt ? new Date(invitation.createdAt).toLocaleString() : '—'}</dd></div>
@@ -226,14 +227,12 @@ export default function QrManager() {
           </dl>
           {invitationStatus === 'used' && <p className="qr-scan-note">Scanned{recipient ? ` by ${recipient}` : ''}{invitation.usedAt ? ` on ${new Date(invitation.usedAt).toLocaleString()}` : ''}.</p>}
           {invitationStatus === 'cancelled' && <p className="qr-state-note">This invitation is cancelled. Older “revoked” records are shown with the same label.</p>}
-          {!invitation.qrDataUrl && <p className="qr-state-note">QR image unavailable for this saved invitation. You can create a new {invitation.level === 'chapter' ? 'chapter' : 'journey'} QR; it will have a new private link.</p>}
           <div className="qr-card-actions">
             <button type="button" disabled={!invitation.qrDataUrl} onClick={() => invitation.qrDataUrl && setQrTarget(invitation)}>Preview QR</button>
             <button type="button" onClick={() => setPreviewTarget(invitation)}>Preview as Recipient</button>
             {invitation.qrDataUrl && <a href={invitation.qrDataUrl} download={`invitation-${invitation._id}.png`}>Download</a>}
-            <button type="button" onClick={() => void copyInvitationLink(invitation)}>Copy Link</button>
+            {invitation.qrUrl && <button type="button" onClick={() => void copyInvitationLink(invitation)}>Copy Link</button>}
             {canCancel && <button type="button" onClick={() => setResetCodeTarget(invitation)}>Reset Private Code</button>}
-            {!invitation.qrDataUrl && <button className="qr-recreate-button" type="button" onClick={() => createReplacementQr(invitation)}>Create new {invitation.level === 'chapter' ? 'chapter' : 'journey'} QR</button>}
             {canCancel && <button className="cancel-invitation-button" type="button" onClick={() => setCancelTarget(invitation)}>Cancel Invitation</button>}
           </div>
         </div>

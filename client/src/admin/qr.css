@@ -112,8 +112,14 @@
 .qr-card-actions button,.qr-card-actions a{min-height:35px;padding:8px 11px;border-color:#e3d8c8;border-radius:5px;background:#fff;color:#6f542e;font-size:12px}
 .qr-card-actions button:hover,.qr-card-actions a:hover{border-color:#bea477;background:#fbf7ef;color:#513d23}
 .qr-card-actions button:disabled{border-color:#e8e4de;background:#f7f6f3;color:#928b84;cursor:not-allowed}
-.qr-card-actions .qr-recreate-button{border-color:#cdb789;background:#fbf4e7;color:#654a20;font-weight:700}
-.qr-card-actions .qr-recreate-button:hover{border-color:#ad8d58;background:#f5ead5;color:#4d3617}
+.qr-legacy-invitation-notice{margin:11px 0;padding:13px;border:1px solid #e4d3b5;border-radius:7px;background:linear-gradient(135deg,#fffdfa,#f8f0e2)}
+.qr-legacy-invitation-notice .eyebrow{display:block;margin-bottom:5px;color:#987849;font-size:10px}
+.qr-legacy-invitation-notice p{margin:0 0 10px;color:#6b5b4b;font-size:12px;line-height:1.5}
+.qr-legacy-invitation-notice .qr-primary-button{padding:9px 12px;font-size:12px}
+.qr-image-placeholder{display:grid;justify-items:center;gap:4px;color:#8a7651}
+.qr-image-placeholder span{font-size:30px;line-height:1}
+.qr-image-placeholder b{font:13px Georgia,serif}
+.qr-image-placeholder small{font-size:10px}
 .qr-card-actions .cancel-invitation-button{border-color:#e3c2c0;background:#fff8f7;color:#963e42}
 .qr-card-actions .cancel-invitation-button:hover{border-color:#d29c9b;background:#fff0ee;color:#7e292e}
 .qr-empty{border-color:#dfd3c1;border-radius:8px;background:rgba(255,255,255,.62);color:#766b62}
