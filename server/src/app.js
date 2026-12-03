@@ -4362,6 +4362,24 @@ async function cancelQrInvitation(req, res, legacy = false) {
 app.patch('/api/admin/invitations/:id/cancel', auth('admin'), (req, res) => cancelQrInvitation(req, res));
 app.post('/api/admin/qr/:id/revoke', auth('admin'), (req, res) => cancelQrInvitation(req, res, true));
 
+app.post('/api/admin/invitations/:id/verification-code/reset', auth('admin'), async (req, res) => {
+  if (!process.env.MONGODB_URI) return res.status(503).json({ message: 'Invitation management requires MongoDB' });
+  if (!validObjectId(req.params.id)) return res.status(400).json({ message: 'Invitation ID is invalid' });
+  const invitation = await QRInvitation.findById(req.params.id);
+  if (!invitation) return res.status(404).json({ message: 'Invitation not found' });
+  const journey = await Journey.findOne({ _id: invitation.journey, admin: req.user.id });
+  if (!journey) return res.status(403).json({ message: 'Not authorized to reset this invitation code' });
+  if (getInvitationStatus(invitation) !== 'active') {
+    return res.status(409).json({ message: 'Only an active invitation can have its private code reset' });
+  }
+
+  const verificationCode = crypto.randomBytes(24).toString('base64url');
+  invitation.verificationCodeHash = crypto.createHash('sha256').update(verificationCode).digest('hex');
+  await invitation.save();
+  res.set('Cache-Control', 'no-store');
+  return res.json({ invitationId: invitation._id, verificationCode });
+});
+
 app.get('/api/admin/journeys/:journeyId/export', auth('admin'), async (req, res) => {
   const journey = await Journey.findOne({ _id: req.params.journeyId, admin: req.user.id }).lean();
   if (!journey) return res.status(404).json({ message: 'Journey not found' });

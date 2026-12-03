@@ -313,6 +313,16 @@ test('production journey flow persists private content and approval in Atlas', {
     const previewedInvitation = await QRInvitation.findById(qr.body.invitationId);
     assert.equal(previewedInvitation.scans.length, 0);
     assert.equal(await JourneySession.countDocuments({ qrInvitation: qr.body.invitationId }), 0);
+    const resetCode = await request(app)
+      .post(`/api/admin/invitations/${qr.body.invitationId}/verification-code/reset`)
+      .set(adminHeaders);
+    assert.equal(resetCode.status, 200);
+    assert.equal(resetCode.headers['cache-control'], 'no-store');
+    assert.equal(resetCode.body.invitationId, qr.body.invitationId);
+    assert.equal(resetCode.body.verificationCode.length, 32);
+    assert.equal(resetCode.body.verificationCode, resetCode.body.verificationCode.trim());
+    const updatedInvitationCode = await QRInvitation.findById(qr.body.invitationId).select('+verificationCodeHash');
+    assert.equal(updatedInvitationCode.verificationCodeHash, crypto.createHash('sha256').update(resetCode.body.verificationCode).digest('hex'));
     const scanResponses = await Promise.all(Array.from({ length: 2 }, () =>
       request(app).post(`/api/invitations/${invitationToken}/scan`).set('X-Forwarded-For', '198.51.100.11')
     ));
@@ -324,8 +334,11 @@ test('production journey flow persists private content and approval in Atlas', {
     assert.equal(invitationRecord.label, 'TEST QR invitation');
     assert.equal(invitationRecord.scans.length, 1);
     assert.equal(await JourneySession.countDocuments({ qrInvitation: invitationRecord._id, verifiedAt: { $exists: false } }), 1);
+    const rejectedOldCode = await request(app).post(`/api/invitations/${invitationToken}/verify`).set('X-Forwarded-For', '198.51.100.11')
+      .send({ email: recipientEmail, invitationCode: qr.body.verificationCode, password: 'TestRecipientPassword123!' });
+    assert.equal(rejectedOldCode.status, 403);
     const verified = await request(app).post(`/api/invitations/${invitationToken}/verify`).set('X-Forwarded-For', '198.51.100.11')
-      .send({ email: recipientEmail, invitationCode: 'test-private-code-456', password: 'TestRecipientPassword123!' });
+      .send({ email: recipientEmail, invitationCode: resetCode.body.verificationCode, password: 'TestRecipientPassword123!' });
     assert.equal(verified.status, 200);
     assert.equal(verified.body.token, undefined);
     assert.equal(verified.body.stages, undefined);

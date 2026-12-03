@@ -51,6 +51,7 @@
 .qr-toggle span{display:grid;gap:5px}.qr-toggle b{color:#e7d8c3;font-size:12px}.qr-toggle small{color:#aca297;font-size:11px;line-height:1.45}
 .qr-modal-panel form>label small{color:#948a80;font-size:10px}
 .qr-generated-image{display:block;width:min(280px,100%);aspect-ratio:1;object-fit:contain;margin:12px auto;padding:10px;border-radius:6px;background:#fff}
+.qr-invitation-card-preview{display:block;width:100%;height:auto;margin:14px auto;border:1px solid #e6dece;border-radius:5px;background:#fbf8f0}
 .qr-result-details{grid-template-columns:1fr 1fr}.qr-code-label input{font-family:monospace;letter-spacing:.08em}
 .qr-modal-panel .qr-action-row{margin-top:8px}.qr-modal-panel .qr-action-row>*{flex:1}
 .qr-share-link,.qr-preview-link{display:block;margin:10px 0;color:#dfc694;font-size:12px;text-align:center}
