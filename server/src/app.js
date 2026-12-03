@@ -2721,26 +2721,57 @@ app.get('/api/recipient/journeys', auth('recipient'), async (req, res) => {
 });
 
 function chapterBlocksForStage(stage) {
-  const configured = stage.experience?.blocks?.filter(block => block.enabled !== false);
-  if (configured?.length) return configured.map(block => ({
+  return getChapterBlocks(stage).map(block => ({
     id: block.id,
     type: block.type,
     title: block.title || '',
     body: block.body || '',
     required: Boolean(block.required || !block.optional),
     optional: block.optional,
-    config: block.config || {},
+    config: removeQuizAnswers(block.config || {}),
     ratingSettings: block.ratingSettings || {}
   }));
-  if (stage.letter?.paragraphs?.length) return [{
-    id: 'letter', type: 'romantic_letter', title: stage.letter.heading || 'A letter for you',
-    body: stage.letter.paragraphs.join('\n'), required: true, optional: false, config: {}, ratingSettings: {}
-  }];
-  return [{ id: 'completion', type: 'completion_screen', title: 'A beautiful moment', body: stage.completionMessage || '', required: false, optional: true, config: {}, ratingSettings: {} }];
+}
+
+async function chapterBlocksForRecipient(stage, journeyId) {
+  return Promise.all(chapterBlocksForStage(stage).map(async block => {
+    const mediaAssetId = block.config.mediaAssetId;
+    if (!validObjectId(mediaAssetId)) return block;
+    const asset = await MediaAsset.findOne({
+      _id: mediaAssetId,
+      journey: journeyId,
+      stage: stage._id,
+      purpose: { $in: ['cover', 'flyer', 'gift-preview'] },
+      approvalStatus: 'approved'
+    });
+    const config = { ...block.config };
+    delete config.mediaAssetId;
+    if (asset) {
+      config.imageUrl = getDeliveryUrl(asset);
+    }
+    return { ...block, config };
+  }));
+}
+
+function isCorrectChapterQuizAnswer(question, draft) {
+  const normalize = value => String(value ?? '').trim().toLocaleLowerCase();
+  const expected = (Array.isArray(question?.answer) ? question.answer : [question?.answer])
+    .map(normalize).filter(Boolean).sort();
+  const submitted = Array.isArray(draft?.selected)
+    ? draft.selected.map(normalize).filter(Boolean).sort()
+    : [normalize(draft?.answer)].filter(Boolean);
+  return expected.length > 0
+    && expected.length === submitted.length
+    && expected.every((answer, index) => answer === submitted[index]);
 }
 
 function chapterBlockRequiresResponse(block) {
-  return !(['letter', 'romantic_letter'].includes(block.type) && Boolean(block.body?.trim()));
+  if (['letter', 'romantic_letter'].includes(block.type)) return !Boolean(block.body?.trim());
+  return [
+    'family_photo_upload', 'personal_video_upload', 'memory',
+    'quiz', 'interactive_quiz', 'question_answer', 'puzzle_challenge', 'riddle',
+    'secret_message', 'hidden_clue', 'hidden_envelope', 'chapter_rating'
+  ].includes(block.type);
 }
 
 async function authorizeChapterRequest(req, res) {
@@ -2774,7 +2805,7 @@ app.get('/api/recipient/journeys/:journeyId/chapters/:chapterId', auth('recipien
   const access = await authorizeChapterRequest(req, res);
   if (!access) return;
   const { stage, session } = access;
-  const blocks = chapterBlocksForStage(stage);
+  const blocks = await chapterBlocksForRecipient(stage, session.journey);
   const now = new Date();
   let progress = await ChapterProgress.findOne({
     journey: session.journey, chapter: stage._id, recipient: req.user.id
@@ -2924,7 +2955,14 @@ app.post('/api/recipient/journeys/:journeyId/chapters/:chapterId/blocks/:blockId
       });
     }
   }
-  const draft = progress?.draftResponses?.[req.params.blockId] || req.body?.draft || {};
+  const draft = req.body?.draft ?? progress?.draftResponses?.[req.params.blockId] ?? {};
+  const questionIndex = block.config?.questionIndex;
+  if (Number.isInteger(questionIndex) && ['quiz', 'interactive_quiz'].includes(block.type)) {
+    const question = stage.quiz?.questions?.[questionIndex];
+    if (!question || !isCorrectChapterQuizAnswer(question, draft)) {
+      return res.status(400).json({ message: 'Not quite—try this little clue again ❤️' });
+    }
+  }
   if ((block.required || block.config?.required) && chapterBlockRequiresResponse(block) && typeof draft === 'object' && Object.keys(draft).length === 0) {
     return res.status(400).json({ message: 'Complete this little moment before continuing.' });
   }
@@ -3068,6 +3106,13 @@ app.post('/api/recipient/journeys/:journeyId/chapters/:chapterId/complete', auth
         missing: [...new Set(missingFinal)]
       });
     }
+  }
+  await Stage.updateOne({ _id: stage._id, journey: session.journey }, { $set: { status: 'completed' } });
+  if (nextChapterId) {
+    await Stage.updateOne(
+      { _id: nextChapterId, journey: session.journey, status: 'locked' },
+      { $set: { status: 'active' } }
+    );
   }
   await ChapterProgress.findOneAndUpdate(
     { journey: session.journey, chapter: stage._id, recipient: req.user.id },
@@ -4520,4 +4565,6 @@ app.use((err, req, res, next) => {
 app.locals.stageForResponse = stageForResponse;
 app.locals.validateStageConfig = validateStageConfig;
 app.locals.chapterBlockRequiresResponse = chapterBlockRequiresResponse;
+app.locals.chapterBlocksForStage = chapterBlocksForStage;
+app.locals.isCorrectChapterQuizAnswer = isCorrectChapterQuizAnswer;
 module.exports = app;

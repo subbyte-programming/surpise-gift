@@ -52,12 +52,12 @@ export function QuizBlock({ block, draft, onChange, onComplete }: BlockProps) {
   const options = Array.isArray(block.config?.options) ? block.config.options as string[] : []
   const answer = typeof draft?.answer === 'string' ? draft.answer : ''
   const correct = typeof block.config?.answer === 'string' ? block.config.answer : ''
-  const wrong = answer && answer !== correct
+  const wrong = Boolean(correct && answer && answer !== correct)
   const multi = block.config?.mode === 'multi'
   const selected = Array.isArray(draft?.selected) ? draft.selected as string[] : []
   const satisfied = multi ? selected.length > 0 : Boolean(answer)
   useRequirement(onComplete, draft, false)
-  return <section className="chapter-content-block quiz-block"><span>ONE LITTLE CHALLENGE</span><h2>{block.title}</h2><p>{block.body}</p>{multi ? <div className="quiz-options">{options.map(option => <button className={selected.includes(option) ? 'selected' : ''} type="button" key={option} onClick={() => onChange({ selected: selected.includes(option) ? selected.filter(item => item !== option) : [...selected, option] })}>{option}</button>)}</div> : <div className="quiz-options">{options.map(option => <button className={answer === option ? 'selected' : ''} type="button" key={option} onClick={() => onChange({ answer: option })}>{option}</button>)}</div>} {wrong && <p className="block-validation">Not quite—try that little clue one more time ❤️</p>} {satisfied && <button className="gold-button" type="button" onClick={onComplete}>Answer saved</button>}</section>
+  return <section className="chapter-content-block quiz-block"><span>ONE LITTLE CHALLENGE</span><h2>{block.title}</h2><p>{block.body}</p>{multi ? <div className="quiz-options">{options.map(option => <button className={selected.includes(option) ? 'selected' : ''} type="button" key={option} onClick={() => onChange({ selected: selected.includes(option) ? selected.filter(item => item !== option) : [...selected, option] })}>{option}</button>)}</div> : <div className="quiz-options">{options.map(option => <button className={answer === option ? 'selected' : ''} type="button" key={option} onClick={() => onChange({ answer: option })}>{option}</button>)}</div>} {wrong && <p className="block-validation">Not quite—try that little clue one more time ❤️</p>} {satisfied && <button className="gold-button" type="button" onClick={onComplete}>Check my answer</button>}</section>
 }
 
 export function QABlock({ block, draft, onChange, onComplete }: BlockProps) {
@@ -103,7 +103,11 @@ export function PuzzleBlock({ block, draft, onChange, onComplete }: BlockProps) 
 }
 
 export function GiftRevealBlock({ block, onComplete }: BlockProps) {
-  return <section className="chapter-content-block gift-reveal-block"><Heart /><h2>{block.title}</h2><p>{block.body}</p><button className="gold-button" type="button" onClick={onComplete}>Open the reveal</button></section>
+  const highlights = Array.isArray(block.config?.highlights)
+    ? block.config.highlights.filter((highlight): highlight is string => typeof highlight === 'string' && Boolean(highlight.trim()))
+    : []
+  const imageUrl = typeof block.config?.imageUrl === 'string' ? block.config.imageUrl : ''
+  return <section className="chapter-content-block gift-reveal-block"><Heart /><h2>{block.title}</h2><p>{block.body}</p>{imageUrl && <img className="gift-reveal-image" src={imageUrl} alt={typeof block.config?.imageAlt === 'string' ? block.config.imageAlt : block.title} />}{highlights.length > 0 && <ul className="gift-reveal-highlights">{highlights.map((highlight, index) => <li key={`${index}-${highlight}`}>{highlight}</li>)}</ul>}<button className="gold-button" type="button" onClick={onComplete}>Open the reveal</button></section>
 }
 
 export function HiddenClueBlock({ block, draft, onChange, onComplete }: BlockProps) {

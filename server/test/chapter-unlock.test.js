@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { Journey } = require('../src/models');
 const {
   evaluateChapterCompletion,
+  getChapterBlocks,
   isPublishedJourney
 } = require('../src/chapter-unlock');
 
@@ -30,6 +31,27 @@ test('T1 first chapter complete rules require all required blocks', () => {
 test('T2 finishing required blocks makes chapter completion valid', () => {
   const result = evaluateChapterCompletion(chapter(), { completedBlockIds: ['welcome', 'letter'], rating: null, uploadRefs: {} });
   assert.equal(result.complete, true);
+});
+
+test('legacy letters and quiz questions become sequential required chapter blocks', () => {
+  const legacyChapter = {
+    letter: { heading: 'A little wish', paragraphs: ['A warm note.'] },
+    quiz: { questions: [
+      { prompt: 'Question one?', type: 'multiple_choice', options: ['A', 'B'], answer: 'A' },
+      { prompt: 'Question two?', type: 'multiple_choice', options: ['C', 'D'], answer: 'D' }
+    ] },
+    completionRules: { requiredBlockIds: [], ratingRequired: false }
+  };
+  const blocks = getChapterBlocks(legacyChapter);
+  assert.deepEqual(blocks.map(block => block.id), ['letter', 'quiz-question-1', 'quiz-question-2']);
+  assert.equal(blocks[0].body, 'A warm note.');
+  assert.equal(blocks[1].config.questionIndex, 0);
+  assert.equal(blocks[1].config.answer, undefined);
+  const completion = evaluateChapterCompletion(legacyChapter, {
+    completedBlockIds: ['letter', 'quiz-question-1', 'quiz-question-2'],
+    uploadRefs: {}
+  });
+  assert.equal(completion.complete, true);
 });
 
 test('T3 missing required blocks are returned as missing', () => {

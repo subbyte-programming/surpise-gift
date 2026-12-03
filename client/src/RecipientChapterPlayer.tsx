@@ -43,6 +43,13 @@ function blockSatisfied(block: ChapterBlock, draft: any) {
   if (block.type === 'secret_message' || block.type === 'hidden_clue') return Boolean(draft?.revealed)
   if (block.type === 'puzzle_challenge') return typeof draft?.answer === 'string' && draft.answer.trim().length > 0
   if (block.type === 'chapter_rating') return Number(draft?.stars || 0) >= 1
+  if ([
+    'welcome_screen', 'cinematic_intro', 'story_timeline', 'timeline',
+    'photo_gallery', 'image_gallery', 'video_message', 'video_reveal',
+    'memory_cards', 'family_messages', 'family_message', 'gift_reveal',
+    'interactive_map', 'audio_message', 'special_animation',
+    'completion_screen', 'celebration', 'countdown'
+  ].includes(block.type)) return true
   if (typeof draft === 'object') return Object.keys(draft || {}).length > 0
   return typeof draft === 'string' ? draft.trim().length > 0 : Boolean(draft)
 }

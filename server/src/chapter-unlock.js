@@ -5,7 +5,34 @@ function isRecord(value) {
 function getChapterBlocks(stage) {
   const configured = stage?.experience?.blocks?.filter(block => block.enabled !== false);
   if (configured?.length) return configured;
-  if (stage?.letter?.paragraphs?.length) return [{ id: 'letter', type: 'romantic_letter', required: true, optional: false, config: {} }];
+  const blocks = [];
+  if (stage?.letter?.paragraphs?.length) {
+    blocks.push({
+      id: 'letter',
+      type: 'romantic_letter',
+      title: stage.letter.heading || 'A letter for you',
+      body: stage.letter.paragraphs.join('\n'),
+      required: true,
+      optional: false,
+      config: {}
+    });
+  }
+  for (const [index, question] of (stage?.quiz?.questions || []).entries()) {
+    blocks.push({
+      id: `quiz-question-${index + 1}`,
+      type: 'interactive_quiz',
+      title: question.prompt || question.title || `Question ${index + 1}`,
+      body: question.description || '',
+      required: true,
+      optional: false,
+      config: {
+        options: question.options || [],
+        ...(question.type === 'multiple_correct' ? { mode: 'multi' } : {}),
+        questionIndex: index
+      }
+    });
+  }
+  if (blocks.length) return blocks;
   return [{ id: 'completion', type: 'completion_screen', required: false, optional: true, config: {} }];
 }
 

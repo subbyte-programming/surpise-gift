@@ -176,6 +176,10 @@ test('chapter block IDs are stable and duplicate IDs are rejected', async () => 
 
 test('content-only letter blocks can be completed without a recipient response', () => {
   assert.equal(app.locals.chapterBlockRequiresResponse({
+    type: 'welcome_screen',
+    body: 'A little welcome.'
+  }), false);
+  assert.equal(app.locals.chapterBlockRequiresResponse({
     type: 'romantic_letter',
     body: 'A note from the creator.'
   }), false);
@@ -183,6 +187,25 @@ test('content-only letter blocks can be completed without a recipient response',
     type: 'letter',
     body: '   '
   }), true);
+});
+
+test('recipient quiz blocks hide answer keys and server grading checks the saved answer', () => {
+  const [block] = app.locals.chapterBlocksForStage({
+    experience: {
+      blocks: [{
+        id: 'quiz-question-1',
+        type: 'interactive_quiz',
+        title: 'A little question',
+        enabled: true,
+        required: true,
+        optional: false,
+        config: { options: ['A', 'B'], answer: 'A', questionIndex: 0 }
+      }]
+    }
+  });
+  assert.deepEqual(block.config, { options: ['A', 'B'], questionIndex: 0 });
+  assert.equal(app.locals.isCorrectChapterQuizAnswer({ answer: 'A' }, { answer: 'A' }), true);
+  assert.equal(app.locals.isCorrectChapterQuizAnswer({ answer: 'A' }, { answer: 'B' }), false);
 });
 
 test('invalid stage types, experience values, and malformed question IDs fail validation', async () => {
